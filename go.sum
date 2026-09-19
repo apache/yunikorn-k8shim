@@ -14,6 +14,8 @@ github.com/apache/yunikorn-core v0.0.0-20261210081321-f6b0d4f28f31 h1:F6EN/0ZFV4
 github.com/apache/yunikorn-core v0.0.0-20261210081321-f6b0d4f28f31/go.mod h1:XRBGZn/hgJZZSoh1ctfejj0s5E/dpgTMLE0E8kcxfpg=
 github.com/apache/yunikorn-scheduler-interface v0.0.0-20261210040725-dff9779773e5 h1:EYZgW6A3Gyw6HDeJEfwdkLeAa7n2uiehlK4sGJVhorM=
 github.com/apache/yunikorn-scheduler-interface v0.0.0-20261210040725-dff9779773e5/go.mod h1:jMD/lP8K6XZJz/c9MWsSL0t1R29jmyfCogcD9pxETWc=
+github.com/apache/yunikorn-scheduler-interface v1.10.1-0.20261210051644-dd838633f4bf h1:Ci6uIQ4K7ZGcoDAwSCJJ8aqT7O+qtLFobKqLP2K41mQ=
+github.com/apache/yunikorn-scheduler-interface v1.10.1-0.20261210051644-dd838633f4bf/go.mod h1:jMD/lP8K6XZJz/c9MWsSL0t1R29jmyfCogcD9pxETWc=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5 h1:0CwZNZbxp69SHPdPJAN/hZIm0C4OItdklCFmMRWYpio=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5/go.mod h1:wHh0iHkYZB8zMSxRWpUBQtwG5a7fFgvEO+odwuTv2gs=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=

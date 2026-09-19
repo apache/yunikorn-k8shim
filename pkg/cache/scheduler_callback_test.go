@@ -1019,7 +1019,9 @@ func TestPreemptionPredicates(t *testing.T) {
 	callback, context := initCallbackTest(t, false, false)
 	defer dispatcher.UnregisterAllEventHandlers()
 	defer dispatcher.Stop()
-	context.predManager = NewMockPredicateManager(false, false, false, false, false)
+	mockPM := NewMockPredicateManager(false, false, false, false, false)
+	mockPM.victimPods = []*v1.Pod{{ObjectMeta: apis.ObjectMeta{UID: taskUID1}}}
+	context.predManager = mockPM
 
 	// pod not found
 	resp := callback.PreemptionPredicates(&si.PreemptionPredicatesArgs{AllocationKey: "unknown", NodeID: fakeNodeName, StartIndex: 0})
@@ -1054,6 +1056,7 @@ func TestPreemptionPredicates(t *testing.T) {
 	resp = callback.PreemptionPredicates(&si.PreemptionPredicatesArgs{AllocationKey: taskUID1, NodeID: fakeNodeName, StartIndex: 0, PreemptAllocationKeys: []string{taskUID1}})
 	assert.Assert(t, resp.Success, "response should have succeeded")
 	assert.Equal(t, int32(0), resp.Index)
+	assert.DeepEqual(t, []string{taskUID1}, resp.VictimAllocationKeys)
 	assert.Assert(t, callback.context.schedulerCache.GetCycleState(&v1.Pod{ObjectMeta: apis.ObjectMeta{
 		Name: taskUID1,
 		UID:  taskUID1,
@@ -1170,6 +1173,7 @@ type mockPredicateManager struct {
 	failPreemptionFilter bool
 	failReserve          bool
 	failPreBind          bool
+	victimPods           []*v1.Pod
 	reserveFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	preBindFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	unreserveFn          func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
@@ -1224,13 +1228,13 @@ func (m *mockPredicateManager) Unreserve(pod *v1.Pod, cycleState *framework.Cycl
 	}
 }
 
-func (m *mockPredicateManager) PreemptionFilter(_ *v1.Pod, _ *framework.NodeInfo, _ *framework.CycleState, _ []*v1.Pod, _ int) (int, map[string]int32) {
+func (m *mockPredicateManager) PreemptionFilter(_ *v1.Pod, _ *framework.NodeInfo, _ *framework.CycleState, _ []*v1.Pod, _ int) (int, []*v1.Pod, map[string]int32) {
 	if m.failPreemptionFilter {
 		err := map[string]int32{}
 		err["fail_preemption_filter"]++
-		return -1, err
+		return -1, nil, err
 	}
-	return 0, nil
+	return 0, m.victimPods, nil
 }
 
 func initCallbackTest(t *testing.T, podAssigned, placeholder bool) (*AsyncRMCallback, *Context) {
