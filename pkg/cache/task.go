@@ -27,6 +27,7 @@ import (
 	"github.com/looplab/fsm"
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
@@ -345,7 +346,8 @@ func (task *Task) postTaskPending() {
 // so we do a delay binding, background process, to avoid blocking main process.
 // Volume binding and pod binding are retried with a backoff; if they ultimately fail
 // the allocation is rolled back to a pending ask so the core can re-schedule the task
-// on a different node. On success we move the task to the next state BOUND.
+// on a different node. A pod deleted before it is bound is released instead.
+// On success we move the task to the next state BOUND.
 func (task *Task) postTaskAllocated() {
 	// Snapshot the fields needed for binding before launching the goroutine without re-acquiring the lock.
 	// We already hold task.lock (via task.handle()) during state transitions.
@@ -421,12 +423,27 @@ func (task *Task) postTaskAllocated() {
 			zap.String("podUID", string(pod.UID)))
 
 		if err := retry.OnError(retryBackoff, func(err error) bool {
+			if apierrors.IsNotFound(err) {
+				return false
+			}
 			log.Log(log.ShimCacheTask).Error("bind pod to node failed, retrying",
 				zap.String("taskID", task.taskID), zap.Error(err))
 			return true
 		}, func() error {
 			return task.context.apiProvider.GetAPIs().KubeClient.Bind(pod, nodeName)
 		}); err != nil {
+			if apierrors.IsNotFound(err) {
+				// a rollback would leave the core an ask for a pod that no longer exists
+				log.Log(log.ShimCacheTask).Info("pod was deleted before it was bound, releasing the allocation",
+					zap.String("taskID", task.taskID),
+					zap.String("podName", pod.Name))
+				task.releaseAllocation(task.GetTaskState(), false)
+				task.lock.Unlock()
+				if hasDRABindings {
+					task.context.unreserve(pod, cycleState, nodeName)
+				}
+				return
+			}
 			log.Log(log.ShimCacheTask).Error("bind pod to node failed after retries",
 				zap.String("taskID", task.taskID), zap.Error(err))
 			task.lock.Unlock()
