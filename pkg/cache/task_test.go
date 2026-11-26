@@ -1260,11 +1260,13 @@ func TestPostTaskAllocated_BindNotFoundReleases(t *testing.T) {
 	assert.Equal(t, int32(1), bindCalls.Load(), "a NotFound bind should not be retried")
 	assert.Assert(t, releaseSent.Load(), "STOPPED_BY_RM release request should be sent")
 	assert.Assert(t, !rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should not be sent")
-	assert.Equal(t, TaskStates().Allocated, task.GetTaskState(), "the pod delete completes the task")
+	assert.Equal(t, TaskStates().Allocated, task.GetTaskState(), "task should stay Allocated until the pod delete completes it")
 }
 
-// TestPostTaskAllocatedWithDRABindings verifies that a failed DRA bind is rolled back, and that
-// Unreserve runs once unless the plugins did not run.
+// TestPostTaskAllocatedWithDRABindings verifies that a failed DRA bind is rolled back unless the pod
+// is gone, and that Unreserve runs once unless the plugins did not run.
+//
+//nolint:funlen
 func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 	events.SetRecorder(events.NewMockedRecorder())
 	defer events.SetRecorder(events.NewMockedRecorder())
@@ -1378,23 +1380,16 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 				assert.Equal(t, "", task.GetAllocationKey(), "allocationKey should be cleared after rollback")
 				assert.Equal(t, "", task.GetNodeName(), "nodeName should be cleared after rollback")
 				assert.Assert(t, rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should be sent")
-				assert.Equal(t, int32(0), unreservedLocked.Load(), "unreserve should not run with the task lock held")
-			} else if tt.podNotFound {
+			} else {
 				// wait for the bind goroutine to return: its deferred DeleteCycleState clears the cycle state
 				err = utils.WaitForCondition(func() bool {
 					return cache.GetCycleState(draTestPod) == nil
 				}, 10*time.Millisecond, 3*time.Second)
 				assert.NilError(t, err, "bind goroutine did not return")
-				assert.Assert(t, !rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should not be sent")
-				assert.Equal(t, int32(0), unreservedLocked.Load(), "unreserve should not run with the task lock held")
-			} else {
-				// wait for the bind goroutine to return: its deferred DeleteCycleState clears the cycle state
-				err = utils.WaitForCondition(func() bool {
-					return task.GetTaskSchedulingState() == TaskSchedAllocated && cache.GetCycleState(draTestPod) == nil
-				}, 10*time.Millisecond, 3*time.Second)
-				assert.NilError(t, err, "pod should be bound")
+				assert.Equal(t, !tt.podNotFound, task.GetTaskSchedulingState() == TaskSchedAllocated, "only a bound pod should be TaskSchedAllocated")
 				assert.Assert(t, !rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should not be sent")
 			}
+			assert.Equal(t, int32(0), unreservedLocked.Load(), "unreserve should not run with the task lock held")
 			assert.Equal(t, tt.unreserveCalls, unreserved.Load(), "unexpected number of unreserve calls")
 			assert.Equal(t, int32(0), unreservedWrongArgs.Load(), "unreserve should get the pod, cycle state and node of the bind")
 		})
