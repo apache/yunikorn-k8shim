@@ -28,6 +28,19 @@ var ErrorUnsupportedKind = errors.New("unsupported object kind")
 
 const (
 	UserInfoAnnotation = siCommon.DomainYuniKorn + "user.info"
+	// RequestReadLimit for http request body size: 1.5Mb per object + overhead, update call has both old and new object.
+	// must be int64, calculation only works for specific multipliers
+	RequestReadLimit                = int64(3.5 * 1024 * 1024)
+	YunikornPod                     = "yunikorn"
+	AdmissionReviewAPIVersion       = "admission.k8s.io/v1"
+	AdmissionReviewKind             = "AdmissionReview"
+	SchedulerValidateConfURLPattern = "http://%s/ws/v1/validate-conf"
+	MutateURL                       = "/mutate"
+	ValidateConfURL                 = "/validate-conf"
+	ContentTypeHeader               = "Content-Type"
+	JsonType                        = "application/json"
+	TextType                        = "text/plain"
+	PodResizeSubResource            = "resize"
 )
 
 type PatchOperation struct {

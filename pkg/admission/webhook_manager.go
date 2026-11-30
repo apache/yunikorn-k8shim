@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/apache/yunikorn-k8shim/pkg/admission/common"
 	"github.com/apache/yunikorn-k8shim/pkg/admission/conf"
 	"github.com/apache/yunikorn-k8shim/pkg/admission/pki"
 	"github.com/apache/yunikorn-k8shim/pkg/client"
@@ -380,7 +381,6 @@ func (wm *webhookManagerImpl) installMutatingWebhook() (bool, error) {
 func (wm *webhookManagerImpl) checkValidatingWebhook(webhook *v1.ValidatingWebhookConfiguration) error {
 	ignore := v1.Ignore
 	none := v1.SideEffectClassNone
-	path := "/validate-conf"
 
 	value, ok := webhook.GetLabels()["app"]
 	if !ok || value != webhookLabel {
@@ -410,7 +410,7 @@ func (wm *webhookManagerImpl) checkValidatingWebhook(webhook *v1.ValidatingWebho
 		return errors.New("webhook: wrong service namespace")
 	}
 
-	if svc.Path == nil || *svc.Path != path {
+	if svc.Path == nil || *svc.Path != common.ValidateConfURL {
 		return errors.New("webhook: wrong service path")
 	}
 
@@ -579,7 +579,8 @@ func (wm *webhookManagerImpl) createEmptyValidatingWebhook() *v1.ValidatingWebho
 func (wm *webhookManagerImpl) populateValidatingWebhook(webhook *v1.ValidatingWebhookConfiguration, caBundle []byte) {
 	ignore := v1.Ignore
 	none := v1.SideEffectClassNone
-	path := "/validate-conf"
+	path := common.ValidateConfURL
+	scope := v1.NamespacedScope
 
 	namespace := wm.conf.GetNamespace()
 	serviceName := wm.conf.GetAmServiceName()
@@ -595,8 +596,17 @@ func (wm *webhookManagerImpl) populateValidatingWebhook(webhook *v1.ValidatingWe
 			},
 			Rules: []v1.RuleWithOperations{{
 				Operations: []v1.OperationType{v1.Create, v1.Update},
-				Rule:       v1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}},
+				Rule:       v1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}, Scope: &scope},
 			}},
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{
+						Key:      "kubernetes.io/metadata.name",
+						Operator: metav1.LabelSelectorOpIn,
+						Values:   []string{namespace},
+					},
+				},
+			},
 			FailurePolicy:           &ignore,
 			AdmissionReviewVersions: []string{"v1"},
 			SideEffects:             &none,
