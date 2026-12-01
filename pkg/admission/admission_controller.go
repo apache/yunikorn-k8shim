@@ -177,7 +177,8 @@ func (c *AdmissionController) processPod(req *admissionv1.AdmissionRequest, name
 		log.Log(log.Admission).Info("Non YuniKorn pod in yunikorn namespace", zap.String("UID", uid))
 	}
 
-	if !c.shouldProcessNamespace(namespace) {
+	// if the pod does not force YuniKorn and the namespace has opted out skip processing
+	if pod.Spec.SchedulerName != constants.SchedulerName && !c.shouldProcessNamespace(namespace) {
 		log.Log(log.Admission).Info("bypassing namespace", zap.String("namespace", namespace))
 		return admissionResponseBuilder(uid, true, "", nil)
 	}
