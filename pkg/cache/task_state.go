@@ -446,9 +446,20 @@ func callbacks(states *TStates) fsm.Callbacks {
 			task := event.Args[0].(*Task) //nolint:errcheck
 			task.handleSubmitTaskEvent()
 		},
+		leaveHook(states.Scheduling): func(_ context.Context, event *fsm.Event) {
+			// only Allocated binds the pod and uses the DRA Reserve
+			if event.Dst != states.Allocated {
+				task := event.Args[0].(*Task) //nolint:errcheck
+				task.deleteDRAReservation()
+			}
+		},
 	}
 }
 
 func beforeHook(event TaskEventType) string {
 	return fmt.Sprintf("before_%s", event)
+}
+
+func leaveHook(state string) string {
+	return fmt.Sprintf("leave_%s", state)
 }

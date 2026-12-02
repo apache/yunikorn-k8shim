@@ -1212,7 +1212,7 @@ func TestPostTaskAllocated_BindExhaustedReschedules(t *testing.T) {
 }
 
 // TestPostTaskAllocatedWithDRABindings verifies that a failed DRA bind is rolled back, and that
-// Unreserve runs once unless the plugins did not run.
+// Unreserve runs once unless no Reserve was kept.
 func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 	events.SetRecorder(events.NewMockedRecorder())
 	defer events.SetRecorder(events.NewMockedRecorder())
@@ -1222,7 +1222,7 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 
 	tests := []struct {
 		name             string
-		failReserve      bool
+		noReservation    bool
 		failPreBind      bool
 		failVolumeBind   bool
 		failPodBind      bool
@@ -1233,13 +1233,13 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 		unreserveCalls   int32
 	}{
 		{name: "success"},
-		{name: "fail reserve", failReserve: true, shouldReschedule: true, unreserveCalls: 1},
+		{name: "no reservation", noReservation: true, shouldReschedule: true},
 		{name: "fail prebind", failPreBind: true, shouldReschedule: true, unreserveCalls: 1},
 		{name: "fail volume bind", failVolumeBind: true, shouldReschedule: true, unreserveCalls: 1},
 		{name: "fail pod bind", failPodBind: true, shouldReschedule: true, unreserveCalls: 1},
 		{name: "pod removed during pod bind", failPodBind: true, removePod: true, shouldReschedule: true, unreserveCalls: 1},
 		{name: "node removed during pod bind", failPodBind: true, removeNode: true, shouldReschedule: true, unreserveCalls: 1},
-		{name: "node removed before reserve", noNode: true, shouldReschedule: true},
+		{name: "node removed before prebind", noNode: true, shouldReschedule: true, unreserveCalls: 1},
 	}
 
 	for _, tt := range tests {
@@ -1261,7 +1261,7 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 				cache.RemoveNode(node2)
 			}
 
-			pm := NewMockPredicateManager(false, false, false, tt.failReserve, tt.failPreBind)
+			pm := NewMockPredicateManager(false, false, false, false, tt.failPreBind)
 			mockedContext, apiProvider := initContextWithMockedPredicateManager(apis, pm, cache)
 			if tt.failPodBind {
 				apiProvider.MockBindFn(func(_ *v1.Pod, _ string) error {
@@ -1290,6 +1290,9 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 				apiProvider.GetAPIs().SchedulerAPI)
 			task := NewTask(taskUID1, app, mockedContext, draTestPod)
 			task.sm.SetState(TaskStates().Scheduling)
+			if !tt.noReservation {
+				setDRAReservation(task, cycleState, fakeNodeName)
+			}
 
 			var unreserved, unreservedLocked, unreservedWrongArgs atomic.Int32
 			pm.unreserveFn = func(pod *v1.Pod, cs *framework.CycleState, nodeName string) {
@@ -1297,16 +1300,7 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 				if pod.UID != draTestPod.UID || cs != cycleState || nodeName != fakeNodeName {
 					unreservedWrongArgs.Add(1)
 				}
-				// from another goroutine, so a task lock held here fails the check instead of hanging
-				free := make(chan struct{})
-				go func() {
-					task.lock.Lock()
-					close(free)
-					task.lock.Unlock()
-				}()
-				select {
-				case <-free:
-				case <-time.After(time.Second):
+				if !taskLockFree(task) {
 					unreservedLocked.Add(1)
 				}
 			}
@@ -1329,6 +1323,7 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 				}, 10*time.Millisecond, 3*time.Second)
 				assert.NilError(t, err, "pod should be bound")
 				assert.Assert(t, !rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should not be sent")
+				assert.Assert(t, getDRAReservation(task) == nil, "the bind should take the reservation")
 			}
 			assert.Equal(t, tt.unreserveCalls, unreserved.Load(), "unexpected number of unreserve calls")
 			assert.Equal(t, int32(0), unreservedWrongArgs.Load(), "unreserve should get the pod, cycle state and node of the bind")
@@ -1336,38 +1331,99 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 	}
 }
 
-func TestPostTaskAllocatedWithPodUpdateDuringReserve(t *testing.T) {
+// taskLockFree reports whether the task lock can be taken within a second. It runs on its own goroutine,
+// so a lock held by the caller fails the check instead of hanging.
+func taskLockFree(task *Task) bool {
+	free := make(chan struct{})
+	go func() {
+		task.lock.Lock()
+		close(free)
+		task.lock.Unlock()
+	}()
+	select {
+	case <-free:
+		return true
+	case <-time.After(time.Second):
+		return false
+	}
+}
+
+// getDRAReservation returns a copy of the reservation on the task, nil if it has none.
+func getDRAReservation(task *Task) *draReservation {
+	task.lock.RLock()
+	defer task.lock.RUnlock()
+	if task.draReservation == nil {
+		return nil
+	}
+	reservation := *task.draReservation
+	return &reservation
+}
+
+// setDRAReservation puts a reservation on the task, as reserveDRA does after a successful Reserve.
+func setDRAReservation(task *Task, cycleState *framework.CycleState, nodeName string) {
+	task.lock.Lock()
+	defer task.lock.Unlock()
+	task.draReservation = &draReservation{cycleState: cycleState, nodeName: nodeName}
+}
+
+func TestLeavingSchedulingDeletesDRAReservation(t *testing.T) {
+	tests := map[string]events.TaskEvent{
+		"complete": NewSimpleTaskEvent(appID1, taskUID1, CompleteTask),
+		"reject":   NewRejectTaskEvent(appID1, taskUID1, "rejected"),
+		"fail":     NewFailTaskEvent(appID1, taskUID1, "failed"),
+		"kill":     NewSimpleTaskEvent(appID1, taskUID1, KillTask),
+	}
+	for name, event := range tests {
+		t.Run(name, func(t *testing.T) {
+			task, pm, _ := newDRAReserveTest(t, false, TaskStates().Scheduling)
+			pod := task.GetTaskPod()
+			cycleState := framework.NewCycleState()
+			setDRAReservation(task, cycleState, fakeNodeName)
+			var unreserved, wrongArgs, locked atomic.Int32
+			pm.unreserveFn = func(p *v1.Pod, cs *framework.CycleState, nodeName string) {
+				if p.UID != pod.UID || cs != cycleState || nodeName != fakeNodeName {
+					wrongArgs.Add(1)
+				}
+				if !taskLockFree(task) {
+					locked.Add(1)
+				}
+				unreserved.Add(1)
+			}
+
+			assert.NilError(t, task.handle(event), "failed to handle the event")
+			err := utils.WaitForCondition(func() bool { return unreserved.Load() == 1 }, 10*time.Millisecond, 3*time.Second)
+			assert.NilError(t, err, "the reservation should be undone")
+			err = utils.WaitForCondition(func() bool { return task.context.schedulerCache.GetCycleState(pod) == nil }, 10*time.Millisecond, time.Second)
+			assert.NilError(t, err, "the cycle state of the dropped reservation should be deleted")
+			assert.Equal(t, int32(0), wrongArgs.Load(), "unreserve should get the pod, cycle state and node of the reservation")
+			assert.Equal(t, int32(0), locked.Load(), "unreserve should not run with the task lock held")
+			assert.Assert(t, getDRAReservation(task) == nil, "the reservation should be deleted")
+		})
+	}
+}
+
+func TestPostTaskAllocatedWithPodUpdateDuringPreBind(t *testing.T) {
 	dispatcher.Start()
 	defer dispatcher.Stop()
-	apis := client.NewMockedAPIProvider(false)
-	cache := external.NewSchedulerCache(apis.GetAPIs())
-	cache.UpdateNode(nodeForTest(fakeNodeName, "10G", "10"))
-	pod := newDRATestPod("dra-update-pod", taskUID1)
-	pod.Spec.SchedulerName = constants.SchedulerName
-	pod.Labels = map[string]string{constants.LabelApplicationID: appID1}
-	cache.UpdatePod(pod)
-	cache.StoreCycleState(pod, framework.NewCycleState())
-	pm := NewMockPredicateManager(false, false, false, false, false)
-	mockedContext, apiProvider := initContextWithMockedPredicateManager(apis, pm, cache)
-	mockedContext.Stop()
-	app := NewApplication(appID1, queueNameA, testUser, testGroups, map[string]string{}, apiProvider.GetAPIs().SchedulerAPI)
-	mockedContext.applications[appID1] = app
-	task := NewTask(taskUID1, app, mockedContext, pod)
-	app.addTask(task)
-	task.sm.SetState(TaskStates().Scheduling)
+	task, pm, _ := newDRAReserveTest(t, false, TaskStates().Scheduling)
+	mockedContext, app, pod := task.context, task.application, task.GetTaskPod()
+	cache := mockedContext.schedulerCache
+	cycleState := cache.GetCycleState(pod)
+	setDRAReservation(task, cycleState, fakeNodeName)
 
-	inReserve, releaseReserve, inPreBind := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	pm.reserveFn = func(*v1.Pod, *framework.CycleState, string) {
-		close(inReserve)
-		<-releaseReserve
+	inPreBind, releasePreBind := make(chan struct{}), make(chan struct{})
+	var wrongArgs atomic.Bool
+	pm.preBindFn = func(p *v1.Pod, cs *framework.CycleState, nodeName string) {
+		wrongArgs.Store(p.UID != pod.UID || cs != cycleState || nodeName != fakeNodeName)
+		close(inPreBind)
+		<-releasePreBind
 	}
-	pm.preBindFn = func(*v1.Pod, *framework.CycleState, string) { close(inPreBind) }
 	err := task.handle(NewAllocateTaskEvent(app.applicationID, task.taskID, taskUID1, fakeNodeName))
 	assert.NilError(t, err, "failed to handle AllocateTask event")
 	select {
-	case <-inReserve:
+	case <-inPreBind:
 	case <-time.After(time.Second):
-		t.Fatal("the bind did not reach Reserve")
+		t.Fatal("the bind did not reach PreBind")
 	}
 
 	// as UpdatePod: hold the context lock, then wait in SetTaskPod for the task lock
@@ -1382,14 +1438,9 @@ func TestPostTaskAllocatedWithPodUpdateDuringReserve(t *testing.T) {
 	select {
 	case <-locked:
 	case <-time.After(time.Second):
-		t.Fatal("Reserve held the context lock")
+		t.Fatal("PreBind held the context lock")
 	}
-	close(releaseReserve)
-	select {
-	case <-inPreBind:
-	case <-time.After(time.Second):
-		t.Fatal("PreBind waited for the context lock")
-	}
+	close(releasePreBind)
 	select {
 	case <-updated:
 	case <-time.After(3 * time.Second):
@@ -1399,6 +1450,7 @@ func TestPostTaskAllocatedWithPodUpdateDuringReserve(t *testing.T) {
 		return task.GetTaskSchedulingState() == TaskSchedAllocated && cache.GetCycleState(pod) == nil
 	}, 10*time.Millisecond, time.Second)
 	assert.NilError(t, err, "pod should be bound")
+	assert.Assert(t, !wrongArgs.Load(), "PreBind should get the pod, the cycle state in the cache and the node")
 }
 
 // TestPostTaskAllocated_VolumeBindExhaustedReschedules verifies that when volume binding
