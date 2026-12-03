@@ -44,12 +44,6 @@ func NewUserGroupAnnotationHandler(conf *conf.AdmissionControllerConf) *UserGrou
 	}
 }
 
-const (
-	defaultPodAnnotationsPath = "/spec/template/metadata/annotations"
-	cronJobPodAnnotationsPath = "/spec/jobTemplate/spec/template/metadata/annotations"
-	PodAnnotationsPath        = "/metadata/annotations"
-)
-
 func (u *UserGroupAnnotationHandler) IsAnnotationAllowed(userName string, groups []string) bool {
 	if u.conf.GetTrustControllers() {
 		for _, sysUser := range u.conf.GetSystemUsers() {
@@ -107,13 +101,8 @@ func (u *UserGroupAnnotationHandler) GetAnnotationsFromRequest(req *admissionv1.
 	return result.annotations, true, err
 }
 
-func (u *UserGroupAnnotationHandler) GetPatchForWorkload(req *admissionv1.AdmissionRequest, user string, groups []string) (*common.PatchOperation, error) {
-	result, err := getResultFromRequest(req)
-	if err != nil {
-		return nil, err
-	}
-
-	patchOp, patchErr := u.getPatchOperation(result.annotations, result.path, user, groups)
+func (u *UserGroupAnnotationHandler) GetPatchForWorkload(extract *ExtractResult, user string, groups []string) (*common.PatchOperation, error) {
+	patchOp, patchErr := u.getPatchOperation(extract.annotations, extract.annotationPath, user, groups)
 	if patchErr != nil {
 		return nil, patchErr
 	}

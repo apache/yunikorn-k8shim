@@ -158,7 +158,10 @@ func TestGetPatchForWorkload(t *testing.T) {
 	for _, testCase := range tests {
 		t.Run("TestGetPatchForWorkload#"+testCase.kind, func(t *testing.T) {
 			req := getAdmissionRequest(t, testCase.obj, testCase.kind)
-			patchOp, err := ah.GetPatchForWorkload(req, "yunikorn", []string{"users", "dev"})
+			extract, err := extractFromReq(req, false)
+			assert.NilError(t, err)
+			var patchOp *common.PatchOperation
+			patchOp, err = ah.GetPatchForWorkload(extract, "yunikorn", []string{"users", "dev"})
 			assert.NilError(t, err)
 			assert.Equal(t, patchOp.Op, "add")
 			assert.Equal(t, patchOp.Path, testCase.path)
