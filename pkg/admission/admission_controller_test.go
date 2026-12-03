@@ -21,6 +21,7 @@ package admission
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -942,13 +943,13 @@ func TestMutatePodResize(t *testing.T) {
 		allowed     bool
 		message     string
 	}{
-		{"placeholder resize", testNS, podResizeSubResource, toJSON(placeholder), false, "placeholder pod resize is not allowed"},
-		{"placeholder resize in bypassed namespace", "bypass", podResizeSubResource, toJSON(placeholder), false, "placeholder pod resize is not allowed"},
+		{"placeholder resize", testNS, common.PodResizeSubResource, toJSON(placeholder), false, "placeholder pod resize is not allowed"},
+		{"placeholder resize in bypassed namespace", "bypass", common.PodResizeSubResource, toJSON(placeholder), false, "placeholder pod resize is not allowed"},
 		{"placeholder update", testNS, "", toJSON(placeholder), true, ""},
-		{"pod resize", testNS, podResizeSubResource, toJSON(pod), true, ""},
-		{"task group member resize", testNS, podResizeSubResource, toJSON(member), true, ""},
-		{"other scheduler resize", testNS, podResizeSubResource, toJSON(otherScheduler), true, ""},
-		{"unreadable pod resize", testNS, podResizeSubResource, []byte("{"), false, "unexpected end of JSON input"},
+		{"pod resize", testNS, common.PodResizeSubResource, toJSON(pod), true, ""},
+		{"task group member resize", testNS, common.PodResizeSubResource, toJSON(member), true, ""},
+		{"other scheduler resize", testNS, common.PodResizeSubResource, toJSON(otherScheduler), true, ""},
+		{"unreadable pod resize", testNS, common.PodResizeSubResource, []byte("{"), false, "unexpected end of JSON input"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1419,4 +1420,41 @@ func createAdmissionControllerForTest() *AdmissionController {
 	pcCache := createPriorityClassCacheForTest()
 	nsCache := createNamespaceClassCacheForTest()
 	return InitAdmissionController(createConfig(), pcCache, nsCache)
+}
+
+func TestAdmissionController_Serve(t *testing.T) {
+	post := strings.Builder{}
+	post.Grow(int(common.RequestReadLimit) - 1)
+	for range common.RequestReadLimit {
+		post.WriteByte('a')
+	}
+	tests := []struct {
+		name    string
+		url     string
+		content string
+		reader  io.Reader
+		status  int
+	}{
+		{"missing contenttype", common.ValidateConfURL, "", strings.NewReader("fake body"), http.StatusUnsupportedMediaType},
+		{"incorrect type", common.MutateURL, common.TextType, strings.NewReader("fake body"), http.StatusUnsupportedMediaType},
+		{"wrong URL", "/unknown", common.JsonType, strings.NewReader("fake body"), http.StatusNotFound},
+		{"empty body", common.ValidateConfURL, common.JsonType, strings.NewReader(""), http.StatusBadRequest},
+		{"too long body", common.ValidateConfURL, common.JsonType, strings.NewReader(post.String() + "bb"), http.StatusRequestEntityTooLarge},
+		{"incorrect content", common.MutateURL, common.JsonType, strings.NewReader("fake body"), http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequest("POST", tt.url, tt.reader)
+			assert.NilError(t, err)
+			req.Header.Set(common.ContentTypeHeader, tt.content)
+			rr := httptest.NewRecorder()
+			c := &AdmissionController{}
+			c.Serve(rr, req)
+			assert.Equal(t, tt.status, rr.Code, "unexpected status code")
+			if tt.status == http.StatusOK {
+				body := rr.Body.String()
+				assert.Assert(t, strings.Contains(body, "yunikorn-invalid-body"), "expected yunikorn error in body")
+			}
+		})
+	}
 }

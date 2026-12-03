@@ -46,16 +46,6 @@ import (
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 )
 
-const (
-	yunikornPod                     = "yunikorn"
-	admissionReviewAPIVersion       = "admission.k8s.io/v1"
-	admissionReviewKind             = "AdmissionReview"
-	schedulerValidateConfURLPattern = "http://%s/ws/v1/validate-conf"
-	mutateURL                       = "/mutate"
-	podResizeSubResource            = "resize"
-	validateConfURL                 = "/validate-conf"
-)
-
 var (
 	runtimeScheme = runtime.NewScheme()
 	codecs        = serializer.NewCodecFactory(runtimeScheme)
@@ -142,7 +132,7 @@ func (c *AdmissionController) mutate(req *admissionv1.AdmissionRequest) *admissi
 
 	if req.Operation == admissionv1.Update {
 		if req.Kind.Kind == metadata.Pod {
-			if req.SubResource == podResizeSubResource {
+			if req.SubResource == common.PodResizeSubResource {
 				return c.processPodResize(req)
 			}
 			return c.processPodUpdate(req, namespace)
@@ -166,7 +156,7 @@ func (c *AdmissionController) processPod(req *admissionv1.AdmissionRequest, name
 	}
 
 	if namespace == schedulerconf.GetSchedulerNamespace() {
-		if utils.GetPodLabelValue(&pod, constants.LabelApp) == yunikornPod {
+		if utils.GetPodLabelValue(&pod, constants.LabelApp) == common.YunikornPod {
 			if pod.Spec.SchedulerName == constants.SchedulerName {
 				log.Log(log.Admission).Info("YuniKorn pod has self as scheduler")
 				return admissionResponseBuilder(uid, false, "YuniKorn cannot schedule itself", nil)
@@ -313,8 +303,8 @@ func (c *AdmissionController) processPodUpdate(req *admissionv1.AdmissionRequest
 	}
 
 	if namespace == schedulerconf.GetSchedulerNamespace() {
-		wasYuniKorn := utils.GetPodLabelValue(&oldPod, constants.LabelApp) == yunikornPod
-		isYuniKorn := utils.GetPodLabelValue(&newPod, constants.LabelApp) == yunikornPod
+		wasYuniKorn := utils.GetPodLabelValue(&oldPod, constants.LabelApp) == common.YunikornPod
+		isYuniKorn := utils.GetPodLabelValue(&newPod, constants.LabelApp) == common.YunikornPod
 		if isYuniKorn != wasYuniKorn {
 			return admissionResponseBuilder(uid, false, "YuniKorn app label change not allowed", nil)
 		}
@@ -655,7 +645,7 @@ func (c *AdmissionController) validateConfigMap(namespace string, cm *v1.ConfigM
 	checksum := fmt.Sprintf("%X", sha256.Sum256([]byte(content)))
 	log.Log(log.Admission).Info("Validating YuniKorn configuration", zap.String("checksum", checksum))
 	log.Log(log.Admission).Debug("Configmap data", zap.ByteString("content", []byte(content)))
-	response, err := http.Post(fmt.Sprintf(schedulerValidateConfURLPattern, c.conf.GetSchedulerServiceAddress()), "application/json", bytes.NewBuffer([]byte(content)))
+	response, err := http.Post(fmt.Sprintf(common.SchedulerValidateConfURLPattern, c.conf.GetSchedulerServiceAddress()), common.JsonType, bytes.NewBuffer([]byte(content)))
 	if err != nil {
 		log.Log(log.Admission).Error("YuniKorn scheduler is unreachable, assuming configmap is valid", zap.Error(err))
 		return nil
@@ -687,9 +677,9 @@ func (c *AdmissionController) validateConfigMap(namespace string, cm *v1.ConfigM
 	return nil
 }
 
-func (c *AdmissionController) Health(w http.ResponseWriter, r *http.Request) {
+func (c *AdmissionController) Health(w http.ResponseWriter, _ *http.Request) {
 	// for now, always healthy
-	w.Header().Set("Content-type", "text/plain")
+	w.Header().Set(common.ContentTypeHeader, common.TextType)
 	w.WriteHeader(200)
 	_, err := w.Write([]byte("OK\r\n"))
 	if err != nil {
@@ -700,54 +690,56 @@ func (c *AdmissionController) Health(w http.ResponseWriter, r *http.Request) {
 
 func (c *AdmissionController) Serve(w http.ResponseWriter, r *http.Request) {
 	log.Log(log.Admission).Debug("request", zap.Any("httpRequest", r))
-	var body []byte
-	if r.Body != nil {
-		var err error
-		body, err = io.ReadAll(r.Body)
-		if err != nil || len(body) == 0 {
-			log.Log(log.Admission).Debug("illegal request received: body invalid", zap.Error(err))
-			http.Error(w, "empty or invalid body", http.StatusBadRequest)
-			return
-		}
-	}
-
 	// verify the content type is accurate
-	contentType := r.Header.Get("Content-Type")
-	if contentType != "application/json" {
-		log.Log(log.Admission).Debug("illegal request received: invalid content type", zap.String("requested content type", contentType))
+	currentType := r.Header.Get(common.ContentTypeHeader)
+	if currentType != common.JsonType {
+		log.Log(log.Admission).Debug("illegal request received: invalid content type", zap.String("requested content type", currentType))
 		http.Error(w, "invalid Content-Type, expect `application/json`", http.StatusUnsupportedMediaType)
 		return
 	}
 
 	urlPath := r.URL.Path
-	if urlPath != mutateURL && urlPath != validateConfURL {
+	if urlPath != common.MutateURL && urlPath != common.ValidateConfURL {
 		log.Log(log.Admission).Debug("unsupported request received", zap.String("urlPath", urlPath))
 		http.Error(w, "request is neither mutation nor validation", http.StatusNotFound)
 		return
 	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, common.RequestReadLimit)) // limit the size read
+	if err != nil || len(body) == 0 {
+		log.Log(log.Admission).Debug("illegal request received: body invalid", zap.Error(err))
+		// filter out body too large errors first
+		if mbe, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, mbe.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
+
 	ar := admissionv1.AdmissionReview{TypeMeta: metav1.TypeMeta{
-		APIVersion: admissionReviewAPIVersion,
-		Kind:       admissionReviewKind,
+		APIVersion: common.AdmissionReviewAPIVersion,
+		Kind:       common.AdmissionReviewKind,
 	}}
 
 	var admissionResponse *admissionv1.AdmissionResponse
-	_, _, err := deserializer.Decode(body, nil, &ar)
+	_, _, err = deserializer.Decode(body, nil, &ar)
 	if err != nil || ar.Request == nil {
 		log.Log(log.Admission).Error("request body decode failed or request empty", zap.Error(err))
 		admissionResponse = admissionResponseBuilder("yunikorn-invalid-body", false, "body decode failed", nil)
 	} else {
 		req := ar.Request
 		switch urlPath {
-		case mutateURL:
+		case common.MutateURL:
 			admissionResponse = c.mutate(req)
-		case validateConfURL:
+		case common.ValidateConfURL:
 			admissionResponse = c.validateConf(req)
 		}
 	}
 	admissionReview := admissionv1.AdmissionReview{
 		TypeMeta: metav1.TypeMeta{
-			APIVersion: admissionReviewAPIVersion,
-			Kind:       admissionReviewKind,
+			APIVersion: common.AdmissionReviewAPIVersion,
+			Kind:       common.AdmissionReviewKind,
 		},
 		Response: admissionResponse,
 	}
