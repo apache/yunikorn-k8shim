@@ -486,6 +486,155 @@ var _ = ginkgo.Describe("Preemption", func() {
 		gomega.Ω(err).ShouldNot(HaveOccurred())
 	})
 
+	ginkgo.It("Verify_foreign_pod_preemption", func() {
+		ginkgo.By("Configure root.sandbox1 with guaranteed memory and short preemption delay")
+		yunikorn.UpdateCustomConfigMapWrapper(oldConfigMap, "", func(sc *configs.SchedulerConfig) error {
+			sc.Partitions[0].PlacementRules = nil
+			return common.AddQueue(sc, "default", "root", configs.QueueConfig{
+				Name:       "sandbox1",
+				Resources:  configs.Resources{Guaranteed: map[string]string{"memory": fmt.Sprintf("%dM", WorkerMemRes)}},
+				Properties: map[string]string{"preemption.delay": "1s"},
+			})
+		})
+
+		foreignNS := "foreign-" + common.RandSeq(5)
+		ginkgo.By("Creating YuniKorn-bypassed namespace for foreign pods: " + foreignNS)
+		_, err := kClient.CreateNamespace(foreignNS, map[string]string{
+			constants.AnnotationEnableYuniKorn: constants.False,
+		})
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ginkgo.DeferCleanup(func() {
+			tests.DumpClusterInfoIfSpecFailed(suiteName, []string{foreignNS})
+			gomega.Ω(kClient.TearDownNamespace(foreignNS)).To(gomega.Succeed())
+		})
+
+		foreignLowPC := schedulingv1.PriorityClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "foreign-low-pc-" + common.RandSeq(4)},
+			Value:      10,
+		}
+		ykHighPC := schedulingv1.PriorityClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "yk-high-pc-" + common.RandSeq(4)},
+			Value:      1000,
+		}
+		_, err = kClient.CreatePriorityClass(&foreignLowPC)
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ginkgo.DeferCleanup(func() { gomega.Ω(kClient.DeletePriorityClass(foreignLowPC.Name)).To(gomega.Succeed()) })
+		_, err = kClient.CreatePriorityClass(&ykHighPC)
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ginkgo.DeferCleanup(func() { gomega.Ω(kClient.DeletePriorityClass(ykHighPC.Name)).To(gomega.Succeed()) })
+
+		// Deploy 3 foreign pods (each ~25% of Worker memory = ~75% occupied, leaving ~25% free):
+		// 1 opted-out foreign pod + 2 preemptable foreign pods scheduled by default-scheduler.
+		foreignSpecs := []struct {
+			name     string
+			optedOut k8s.AllowPreemptOpted
+		}{
+			{"foreign-opted-out", k8s.Deny},
+			{"foreign-victim-1", k8s.Allow},
+			{"foreign-victim-2", k8s.Allow},
+		}
+		foreignUIDs := make(map[string]string, len(foreignSpecs))
+		for _, spec := range foreignSpecs {
+			fObj, podErr := k8s.InitSleepPod(k8s.SleepPodConfig{
+				Name:     spec.name,
+				NS:       foreignNS,
+				Mem:      sleepPodMemLimit2,
+				Time:     600,
+				Optedout: spec.optedOut,
+				Labels:   map[string]string{"app": spec.name},
+			})
+			gomega.Ω(podErr).NotTo(HaveOccurred())
+			fObj.Spec.SchedulerName = v1.DefaultSchedulerName
+			fObj.Spec.PriorityClassName = foreignLowPC.Name
+			delete(fObj.Labels, "applicationId")
+
+			created, createErr := kClient.CreatePod(fObj, foreignNS)
+			gomega.Ω(createErr).NotTo(HaveOccurred())
+			foreignUIDs[spec.name] = string(created.UID)
+			gomega.Ω(kClient.WaitForPodRunning(foreignNS, spec.name, 60*time.Second)).To(gomega.Succeed())
+		}
+
+		ginkgo.By("Waiting for YuniKorn core to track all 3 foreign pods on Worker")
+		gomega.Eventually(func() int {
+			nodesDAO, nErr := restClient.GetNodes(constants.DefaultPartition)
+			if nErr != nil || nodesDAO == nil {
+				return 0
+			}
+			matched := 0
+			for _, n := range *nodesDAO {
+				if n.NodeID != Worker {
+					continue
+				}
+				for _, fa := range n.ForeignAllocations {
+					for _, uid := range foreignUIDs {
+						if fa.AllocationKey == uid {
+							matched++
+						}
+					}
+				}
+			}
+			return matched
+		}, 30*time.Second, time.Second).Should(gomega.Equal(3))
+
+		// Deploy higher-priority YuniKorn pod needing ~33% of Worker memory (> ~25% free)
+		ginkgo.By("Deploying higher-priority YuniKorn pod in root.sandbox1 to trigger foreign pod preemption")
+		ykPodObj, err := k8s.InitSleepPod(k8s.SleepPodConfig{
+			Name:     "yk-preemptor",
+			NS:       dev,
+			Mem:      sleepPodMemLimit,
+			Time:     600,
+			Optedout: k8s.Allow,
+			Labels:   map[string]string{"queue": "root.sandbox1"},
+		})
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ykPodObj.Spec.PriorityClassName = ykHighPC.Name
+		ykCreated, err := kClient.CreatePod(ykPodObj, dev)
+		gomega.Ω(err).NotTo(HaveOccurred())
+
+		gomega.Ω(kClient.WaitForPodRunning(dev, ykCreated.Name, 90*time.Second)).To(gomega.Succeed())
+
+		ginkgo.By("Verifying one preemptable foreign pod was preempted and deleted while opted-out foreign pod remains running")
+		fPods, err := kClient.GetPods(foreignNS)
+		gomega.Ω(err).NotTo(HaveOccurred())
+		runningPreemptable := 0
+		optedOutRunning := false
+		for _, p := range fPods.Items {
+			if p.DeletionTimestamp != nil || p.Status.Phase != v1.PodRunning {
+				continue
+			}
+			if p.Name == "foreign-opted-out" {
+				optedOutRunning = true
+			} else {
+				runningPreemptable++
+			}
+		}
+		gomega.Ω(optedOutRunning).To(gomega.BeTrue(), "opted-out foreign pod must not be preempted")
+		gomega.Ω(runningPreemptable).To(gomega.Equal(1), "exactly one preemptable foreign pod should be preempted")
+
+		preemptedVictimName := "foreign-victim-1"
+		if kClient.WaitForPodTerminated(foreignNS, "foreign-victim-1", 5*time.Second) != nil {
+			preemptedVictimName = "foreign-victim-2"
+			gomega.Ω(kClient.WaitForPodTerminated(foreignNS, preemptedVictimName, 60*time.Second)).To(gomega.Succeed())
+		}
+		gomega.Ω(kClient.WaitForPodEvent(foreignNS, preemptedVictimName, "Preempted", 30*time.Second)).To(gomega.Succeed())
+
+		preemptedUID := foreignUIDs[preemptedVictimName]
+		gomega.Eventually(func() bool {
+			nodesDAO, nErr := restClient.GetNodes(constants.DefaultPartition)
+			if nErr != nil || nodesDAO == nil {
+				return false
+			}
+			for _, n := range *nodesDAO {
+				for _, fa := range n.ForeignAllocations {
+					if fa.AllocationKey == preemptedUID {
+						return false
+					}
+				}
+			}
+			return true
+		}, 30*time.Second, time.Second).Should(gomega.BeTrue(), "preempted foreign allocation should be removed from YuniKorn core")
+	})
+
 	ginkgo.AfterEach(func() {
 		tests.DumpClusterInfoIfSpecFailed(suiteName, []string{dev})
 
