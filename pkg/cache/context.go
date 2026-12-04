@@ -117,12 +117,7 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 
 	var sharedDRAManager *dynamicresources.DefaultDRAManager
 	if apis.GetAPIs().IsFeatureEnabled(features.DynamicResourceAllocation) {
-		if !apis.GetAPIs().IsFeatureEnabled(features.DRAExtendedResource) {
-			err := feature.DefaultMutableFeatureGate.OverrideDefault(features.DRAExtendedResource, false)
-			if err != nil {
-				log.Log(log.ShimContext).Warn("unable to override the DRAExtendedResource feature to false", zap.Error(err))
-			}
-		}
+		predicates.DisableUnsupportedDRAFeatures(feature.DefaultMutableFeatureGate, apis.GetAPIs().IsFeatureEnabled(features.DRAExtendedResource))
 		resourceClaimInformer := apis.GetAPIs().ResourceClaimsInformer.Informer()
 		resourceClaimCache := assumecache.NewAssumeCache(ctx.klogger, resourceClaimInformer, "ResourceClaim", "", nil)
 		resourceSliceTracker, err := tracker.StartTracker(context.TODO(), tracker.Options{

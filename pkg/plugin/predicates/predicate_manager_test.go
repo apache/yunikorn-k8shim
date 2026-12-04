@@ -33,6 +33,7 @@ import (
 	runtime2 "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/component-base/featuregate"
 	fwk "k8s.io/kube-scheduler/framework"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	"k8s.io/kubernetes/pkg/features"
@@ -1437,6 +1438,62 @@ func TestEnableOptionalKubernetesFeatureGates(t *testing.T) {
 	EnableOptionalKubernetesFeatureGates()
 	assert.Assert(t, feature.DefaultFeatureGate.Enabled(features.PodLevelResources), "pod level resources not enabled")
 	assert.Assert(t, feature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling), "in-place pod vertical scaling not enabled")
+	assert.Assert(t, feature.DefaultFeatureGate.Enabled(features.InterPodAffinityHostnameFastPath), "inter-pod affinity hostname fast path not enabled")
+}
+
+func TestSetFeatureGate(t *testing.T) {
+	beta := featuregate.FeatureSpec{Default: true, PreRelease: featuregate.Beta}
+	alpha := featuregate.FeatureSpec{Default: false, PreRelease: featuregate.Alpha}
+	locked := featuregate.FeatureSpec{Default: true, PreRelease: featuregate.GA, LockToDefault: true}
+	tests := map[string]struct {
+		spec    featuregate.FeatureSpec
+		enable  bool
+		fails   bool
+		enabled bool
+	}{
+		"turn off a beta feature":   {spec: beta},
+		"turn on an alpha feature":  {spec: alpha, enable: true, enabled: true},
+		"turn on a locked feature":  {spec: locked, enable: true, enabled: true},
+		"turn off a locked feature": {spec: locked, fails: true, enabled: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			gate := featuregate.NewFeatureGate()
+			err := gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{"TestFeature": tc.spec, "OtherFeature": beta})
+			assert.NilError(t, err, "failed to add the features")
+			assert.Equal(t, SetFeatureGate(gate, "TestFeature", tc.enable) != nil, tc.fails, "unexpected error")
+			assert.Equal(t, gate.Enabled("TestFeature"), tc.enabled, "unexpected feature state")
+			// a refused change must not break later ones
+			assert.NilError(t, SetFeatureGate(gate, "OtherFeature", false), "failed to turn off another feature")
+			assert.Assert(t, !gate.Enabled("OtherFeature"), "other feature not turned off")
+		})
+	}
+}
+
+func TestDisableUnsupportedDRAFeatures(t *testing.T) {
+	beta := featuregate.FeatureSpec{Default: true, PreRelease: featuregate.Beta}
+	locked := featuregate.FeatureSpec{Default: true, PreRelease: featuregate.GA, LockToDefault: true}
+	tests := map[string]struct {
+		extendedResourceSpec   featuregate.FeatureSpec
+		serverExtendedResource bool
+		extendedResource       bool
+	}{
+		"server with extended resources":    {extendedResourceSpec: beta, serverExtendedResource: true, extendedResource: true},
+		"server without extended resources": {extendedResourceSpec: beta},
+		// as in k8s 1.37: the refused DRAExtendedResource must not keep DRADeviceBindingConditions on
+		"locked extended resources": {extendedResourceSpec: locked, extendedResource: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			gate := featuregate.NewFeatureGate()
+			err := gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
+				features.DRAExtendedResource: tc.extendedResourceSpec, features.DRADeviceBindingConditions: beta})
+			assert.NilError(t, err, "failed to add the features")
+			DisableUnsupportedDRAFeatures(gate, tc.serverExtendedResource)
+			assert.Equal(t, gate.Enabled(features.DRAExtendedResource), tc.extendedResource, "unexpected DRAExtendedResource state")
+			assert.Assert(t, !gate.Enabled(features.DRADeviceBindingConditions), "DRADeviceBindingConditions not turned off")
+		})
+	}
 }
 
 func TestRunGeneralPredicates(t *testing.T) {
