@@ -23,6 +23,7 @@ import (
 
 	"gotest.tools/v3/assert"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 )
 
 func TestVolumeBinderMock_GetVolumeClaimsCallCount(t *testing.T) {
@@ -36,4 +37,26 @@ func TestVolumeBinderMock_GetVolumeClaimsCallCount(t *testing.T) {
 	_, err = binder.GetPodVolumeClaims(klog.NewKlogr(), nil)
 	assert.NilError(t, err)
 	assert.Equal(t, int32(2), binder.GetVolumeClaimsCallCount(), "call count must increment on every invocation")
+}
+
+func TestVolumeBinderMock_Hooks(t *testing.T) {
+	binder := NewVolumeBinderMock()
+	var found, reverted, bound int
+	binder.MockFindPodVolumesFn(func() { found++ })
+	binder.MockRevertAssumedPodVolumesFn(func() { reverted++ })
+	binder.MockBindPodVolumesFn(func() { bound++ })
+
+	_, _, err := binder.FindPodVolumes(klog.NewKlogr(), nil, nil, nil)
+	assert.NilError(t, err)
+	assert.Equal(t, 1, found, "find hook not called")
+
+	podVolumes := &volumebinding.PodVolumes{}
+	binder.RevertAssumedPodVolumes(podVolumes)
+	assert.Equal(t, 1, reverted, "revert hook not called")
+	assert.Equal(t, 1, binder.RevertCalledCount())
+	assert.Equal(t, podVolumes, binder.RevertedPodVolumes(), "reverted pod volumes not recorded")
+
+	assert.NilError(t, binder.BindPodVolumes(t.Context(), nil, nil))
+	assert.Equal(t, 1, bound, "bind hook not called")
+	assert.Equal(t, int32(1), binder.GetBindCount())
 }
