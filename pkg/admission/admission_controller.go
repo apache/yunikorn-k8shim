@@ -57,7 +57,6 @@ type AdmissionController struct {
 	pcCache           *PriorityClassCache
 	nsCache           *NamespaceCache
 	annotationHandler *metadata.UserGroupAnnotationHandler
-	labelExtractor    metadata.LabelExtractor
 }
 
 type ValidateConfResponse struct {
@@ -193,7 +192,7 @@ func (c *AdmissionController) processPod(req *admissionv1.AdmissionRequest, name
 		patch = append(patch, *patchOp)
 	}
 
-	patch = updateSchedulerName(patch)
+	patch = updateSchedulerName(metadata.PodSchedulerPath, patch)
 
 	if c.shouldLabelNamespace(namespace) {
 		patch = c.updateLabels(namespace, &pod, patch)
@@ -221,26 +220,30 @@ func (c *AdmissionController) processWorkload(req *admissionv1.AdmissionRequest,
 		return admissionResponseBuilder(uid, true, "", nil)
 	}
 
-	labels, supported, err := c.labelExtractor.GetLabelsFromRequest(req, false)
-	if !supported {
-		// Unknown request kind - pass
+	extract, err := metadata.GetResultFromRequest(req, false)
+	if errors.Is(err, common.ErrorUnsupportedKind) {
 		return admissionResponseBuilder(uid, true, "", nil)
 	}
 	if err != nil {
 		return admissionResponseBuilder(uid, false, err.Error(), nil)
 	}
-	// this cannot return unsupported or an error as we have already pulled the labels from the same object which
-	// extracts the exact same data returning a different piece.
-	annotations, _, _ := c.annotationHandler.GetAnnotationsFromRequest(req, false) //nolint: errcheck
 
-	appID := getApplicationIDValue(labels, annotations)
-	if !c.shouldProcessAdmissionReview(namespace, appID) {
-		log.Log(log.Admission).Info("bypassing namespace", zap.String("namespace", namespace))
+	if extract.GetSchedulerName() != constants.SchedulerName && !c.shouldProcessNamespace(namespace) {
+		log.Log(log.Admission).Info("workload bypassing admission request", zap.String("namespace", namespace), zap.String("UID", uid))
 		return admissionResponseBuilder(uid, true, "", nil)
 	}
 
-	userName := req.UserInfo.Username
-	groups := req.UserInfo.Groups
+	log.Log(log.Admission).Info("generating patch for workload",
+		zap.String("namespace", namespace),
+		zap.String("UID", uid),
+		zap.String("type", req.Kind.Kind))
+
+	// do the patching: shared between create and update flows
+	return c.generateWorkloadPatch(extract, uid, req.UserInfo.Username, req.UserInfo.Groups)
+}
+
+func (c *AdmissionController) generateWorkloadPatch(extract *metadata.ExtractResult, uid, userName string, groups []string) *admissionv1.AdmissionResponse {
+	annotations := extract.GetAnnotations()
 	failureResponse, userInfoSet := c.checkUserInfoAnnotation(func() (string, bool) {
 		a, ok := annotations[common.UserInfoAnnotation]
 		return a, ok
@@ -249,25 +252,29 @@ func (c *AdmissionController) processWorkload(req *admissionv1.AdmissionRequest,
 		return failureResponse
 	}
 
+	// Patching the schedulerName here to make sure the resulting pods all have the same scheduler.
+	var patch []common.PatchOperation
+	if extract.GetSchedulerName() != constants.SchedulerName {
+		patch = updateSchedulerName(extract.GetSchedulerPath(), patch)
+	}
+
 	if !userInfoSet && !c.conf.GetBypassAuth() {
-		var patch *common.PatchOperation
-		patch, err = c.annotationHandler.GetPatchForWorkload(req, userName, groups)
+		patchOp, err := c.annotationHandler.GetPatchForWorkload(extract, userName, groups)
 		if err != nil {
 			log.Log(log.Admission).Error("could not generate patch for workload", zap.Error(err))
 			return admissionResponseBuilder(uid, false, err.Error(), nil)
 		}
-
-		patchBytes, patchErr := json.Marshal([]common.PatchOperation{*patch})
-		if patchErr != nil {
-			log.Log(log.Admission).Error("failed to marshal patch", zap.Error(patchErr))
-			return admissionResponseBuilder(uid, false, patchErr.Error(), nil)
-		}
-		log.Log(log.Admission).Info("updating annotations on workload", zap.String("type", req.Kind.Kind),
-			zap.Any("generated patch", patch))
-		return admissionResponseBuilder(uid, true, "", patchBytes)
+		patch = append(patch, *patchOp)
 	}
 
-	return admissionResponseBuilder(uid, true, "", nil)
+	log.Log(log.Admission).Info("generated patch", zap.String("UID", uid), zap.Any("patch", patch))
+
+	patchBytes, patchErr := json.Marshal(patch)
+	if patchErr != nil {
+		log.Log(log.Admission).Error("failed to marshal patch", zap.Error(patchErr))
+		return admissionResponseBuilder(uid, false, patchErr.Error(), nil)
+	}
+	return admissionResponseBuilder(uid, true, "", patchBytes)
 }
 
 // processPodResize rejects an in-place resize of a placeholder: the scheduler books placeholders against the gang's
@@ -316,7 +323,7 @@ func (c *AdmissionController) processPodUpdate(req *admissionv1.AdmissionRequest
 		log.Log(log.Admission).Info("Non YuniKorn pod in scheduler namespace", zap.String("UID", uid))
 	}
 
-	// schedulername can only be set on create if it is not YuniKorn when we get here we should not process it as
+	// schedulerName can only be set on create if it is not YuniKorn when we get here we should not process it as
 	// the name was not patched
 	if !isScheduledByYuniKorn(&newPod) {
 		log.Log(log.Admission).Info("pod update - not scheduled by YuniKorn", zap.String("namespace", namespace))
@@ -348,63 +355,58 @@ func (c *AdmissionController) processWorkloadUpdate(req *admissionv1.AdmissionRe
 	if !c.shouldProcessWorkload(req) {
 		return admissionResponseBuilder(uid, true, "", nil)
 	}
-
-	labels, supported, err := c.labelExtractor.GetLabelsFromRequest(req, false)
-	if !supported {
-		// Unknown request kind - pass
+	extractNew, err := metadata.GetResultFromRequest(req, false)
+	if errors.Is(err, common.ErrorUnsupportedKind) {
 		return admissionResponseBuilder(uid, true, "", nil)
 	}
 	if err != nil {
 		return admissionResponseBuilder(uid, false, err.Error(), nil)
 	}
 
-	var oldLabels map[string]string
-	oldLabels, supported, err = c.labelExtractor.GetLabelsFromRequest(req, true)
-	if !supported {
-		// Unknown request kind - pass
+	// schedulerName is in the template and can change, if it is not in the new template but the namespace needs processing,
+	// process the request. If it is set in the new template process also.
+	// If the new object does not have the scheduler name and the namespace is not marked for processing we're done.
+	// Pods created by the new workload wil not pass through YuniKorn
+	if extractNew.GetSchedulerName() != constants.SchedulerName && !c.shouldProcessNamespace(namespace) {
+		log.Log(log.Admission).Info("workload bypassing admission request", zap.String("namespace", namespace), zap.String("UID", uid))
+		return admissionResponseBuilder(uid, true, "", nil)
+	}
+
+	var extractOld *metadata.ExtractResult
+	extractOld, err = metadata.GetResultFromRequest(req, true)
+	if errors.Is(err, common.ErrorUnsupportedKind) {
 		return admissionResponseBuilder(uid, true, "", nil)
 	}
 	if err != nil {
 		return admissionResponseBuilder(uid, false, err.Error(), nil)
 	}
 
-	// these cannot fail as we have done both object earlier
-	annotations, _, _ := c.annotationHandler.GetAnnotationsFromRequest(req, false)   //nolint: errcheck
-	oldAnnotations, _, _ := c.annotationHandler.GetAnnotationsFromRequest(req, true) //nolint: errcheck
-	oldAppID := getApplicationIDValue(oldLabels, oldAnnotations)
-	newAppID := getApplicationIDValue(labels, annotations)
-	// This might look strange, but we just need to know if old or new appID are not empty.
-	// Both can be empty and the resulting pod could get a generated ID but if set it should be taken into account
-	if !c.shouldProcessAdmissionReview(namespace, oldAppID+newAppID) {
-		log.Log(log.Admission).Info("bypassing namespace", zap.String("namespace", namespace))
-		return admissionResponseBuilder(uid, true, "", nil)
+	// these checks only apply if the workload is already scheduled by YuniKorn
+	if extractOld.GetSchedulerName() == constants.SchedulerName {
+		// This might look strange, but we just need to know if old and new appID via the template differ.
+		// Both can be empty and the resulting pod could get a generated ID but if set it should not change.
+		oldAppID := getApplicationIDValue(extractOld.GetLabels(), extractOld.GetAnnotations())
+		newAppID := getApplicationIDValue(extractNew.GetLabels(), extractNew.GetAnnotations())
+		if oldAppID != newAppID {
+			log.Log(log.Admission).Info("workload update - application ID change not allowed", zap.String("UID", uid))
+			return admissionResponseBuilder(uid, false, "applicationID change is not allowed", nil)
+		}
+		// same for user details they may not change
+		originalUserInfo := extractOld.GetAnnotations()[common.UserInfoAnnotation]
+		newUserInfo := extractNew.GetAnnotations()[common.UserInfoAnnotation]
+		log.Log(log.Admission).Debug("checking original and new workload user annotations",
+			zap.String("original", originalUserInfo),
+			zap.String("new", newUserInfo))
+		if originalUserInfo != newUserInfo {
+			log.Log(log.Admission).Info("workload update - userinfo annotation change not allowed", zap.String("UID", uid))
+			return admissionResponseBuilder(uid, false, "user info annotation change is not allowed", nil)
+		}
 	}
-	originalUserInfo := oldAnnotations[common.UserInfoAnnotation]
-	newUserInfo := annotations[common.UserInfoAnnotation]
-
-	log.Log(log.Admission).Debug("checking original and new workload user annotations",
-		zap.String("original", originalUserInfo),
-		zap.String("new", newUserInfo))
-
-	if originalUserInfo != newUserInfo {
-		log.Log(log.Admission).Info("workload update - userinfo annotation change not allowed", zap.String("UID", uid))
-		return admissionResponseBuilder(uid, false, "user info annotation change is not allowed", nil)
-	}
-
-	if oldAppID != newAppID {
-		log.Log(log.Admission).Info("workload update - application ID change not allowed", zap.String("UID", uid))
-		return admissionResponseBuilder(uid, false, "applicationID change is not allowed", nil)
-	}
-
-	return admissionResponseBuilder(uid, true, "", nil)
-}
-
-func (c *AdmissionController) shouldProcessAdmissionReview(namespace string, appID string) bool {
-	if c.shouldProcessNamespace(namespace) && (appID != "" || c.shouldLabelNamespace(namespace)) {
-		return true
-	}
-
-	return false
+	// Workload needs to be scheduled by YuniKorn now. Patching schedulerName here to make sure the resulting
+	// pods all have the same scheduler. The schedulerName is also patched on creation.
+	// If the old workload was not scheduled by YuniKorn we need to make sure we do the same patch handling
+	// now as done during a creation, otherwise the new pod end up under the wrong user.
+	return c.generateWorkloadPatch(extractNew, uid, req.UserInfo.Username, req.UserInfo.Groups)
 }
 
 func (c *AdmissionController) shouldProcessWorkload(req *admissionv1.AdmissionRequest) bool {
@@ -444,11 +446,11 @@ func (c *AdmissionController) checkUserInfoAnnotation(getAnnotation func() (stri
 	return nil, userInfoSet
 }
 
-func updateSchedulerName(patch []common.PatchOperation) []common.PatchOperation {
+func updateSchedulerName(path string, patch []common.PatchOperation) []common.PatchOperation {
 	log.Log(log.Admission).Info("updating scheduler name")
 	return append(patch, common.PatchOperation{
 		Op:    "add",
-		Path:  "/spec/schedulerName",
+		Path:  path,
 		Value: constants.SchedulerName,
 	})
 }
