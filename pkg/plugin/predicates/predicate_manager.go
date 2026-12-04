@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/config/v1alpha1"
+	"k8s.io/component-base/featuregate"
 	"k8s.io/klog/v2"
 	schedConfig "k8s.io/kube-scheduler/config/v1"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -295,24 +296,43 @@ func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []f
 	return fwk.NewStatus(fwk.Success)
 }
 
-// EnableOptionalKubernetesFeatureGates ensures that any optional Kubernetes feature gates that YuniKorn supports are
-// enabled. Currently, as of Kubernetes 1.32, this includes PodLevelResources and InPlacePodVerticalScaling. These are
-// both safe to enable as part of our default configuration, as they also require the appropriate feature gates to be
-// enabled at the API server to be functional.
-// This needs to be called before any Kubernetes-specific code is initialized (ideally top of main()) and in any unit
-// tests which require this functionality.
+// EnableOptionalKubernetesFeatureGates turns on the optional Kubernetes features that YuniKorn supports.
+// Call it before any Kubernetes code is initialized, and in tests that need these features.
 func EnableOptionalKubernetesFeatureGates() {
-	log.Log(log.ShimPredicates).Debug("Enabling PodLevelResources feature gate")
-	if err := feature.DefaultMutableFeatureGate.Set(fmt.Sprintf("%s=true", features.PodLevelResources)); err != nil {
-		log.Log(log.ShimPredicates).Fatal("Unable to set PodLevelResources feature gate", zap.Error(err))
+	on := []featuregate.Feature{
+		features.PodLevelResources,
+		features.InPlacePodVerticalScaling,
+		// the scheduler cache reads PodsWithRequiredNonHostScopedAntiAffinity, which NodeInfo fills only with this gate on
+		features.InterPodAffinityHostnameFastPath,
 	}
-	log.Log(log.ShimPredicates).Debug("Enabling InPlacePodVerticalScaling feature gate")
-	if err := feature.DefaultMutableFeatureGate.Set(fmt.Sprintf("%s=true", features.InPlacePodVerticalScaling)); err != nil {
-		log.Log(log.ShimPredicates).Fatal("Unable to set InPlacePodVerticalScaling feature gate", zap.Error(err))
+	for _, name := range on {
+		log.Log(log.ShimPredicates).Debug("Enabling feature gate", zap.String("feature", string(name)))
+		if err := SetFeatureGate(feature.DefaultMutableFeatureGate, name, true); err != nil {
+			log.Log(log.ShimPredicates).Fatal("Unable to set feature gate", zap.String("feature", string(name)), zap.Error(err))
+		}
 	}
-	log.Log(log.ShimPredicates).Debug("Enabling InterPodAffinityHostnameFastPath feature gate")
-	if err := feature.DefaultMutableFeatureGate.Set(fmt.Sprintf("%s=true", features.InterPodAffinityHostnameFastPath)); err != nil {
-		log.Log(log.ShimPredicates).Fatal("Unable to set InterPodAffinityHostnameFastPath feature gate", zap.Error(err))
+}
+
+// SetFeatureGate turns a feature on or off by overriding its default, and leaves a feature locked to that value alone,
+// as OverrideDefault refuses every locked feature. SetFromMap is not used: it keeps a refused value, and later calls fail on it.
+func SetFeatureGate(gate featuregate.MutableFeatureGate, name featuregate.Feature, enabled bool) error {
+	if spec, ok := gate.GetAll()[name]; ok && spec.LockToDefault && spec.Default == enabled {
+		return nil
+	}
+	return gate.OverrideDefault(name, enabled)
+}
+
+// DisableUnsupportedDRAFeatures turns off the DRA features that the server or the shim does not support.
+func DisableUnsupportedDRAFeatures(gate featuregate.MutableFeatureGate, serverExtendedResource bool) {
+	// PreBind would call EventRecorder, which the framework handle does not support
+	off := []featuregate.Feature{features.DRADeviceBindingConditions}
+	if !serverExtendedResource {
+		off = append(off, features.DRAExtendedResource)
+	}
+	for _, name := range off {
+		if err := SetFeatureGate(gate, name, false); err != nil {
+			log.Log(log.ShimPredicates).Warn("unable to turn off the feature", zap.String("feature", string(name)), zap.Error(err))
+		}
 	}
 }
 
