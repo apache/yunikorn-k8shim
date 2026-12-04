@@ -29,12 +29,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
@@ -68,6 +71,13 @@ var (
 	ErrorPodNotFound        = errors.New("predicates were not run because pod was not found in cache")
 	ErrorNodeNotFound       = errors.New("predicates were not run because node was not found in cache")
 	ErrorCycleStateNotFound = errors.New("predicates were not run because pod's cycle state was not found in cache")
+
+	foreignPodDeleteBackoff = wait.Backoff{
+		Steps:    5,
+		Duration: 100 * time.Millisecond,
+		Factor:   2.0,
+		Cap:      5 * time.Second,
+	}
 )
 
 // context maintains scheduling state, like apps and apps' tasks.
@@ -460,7 +470,7 @@ func (ctx *Context) updateForeignPod(oldPod, pod *v1.Pod) {
 				zap.String("podName", pod.Name),
 				zap.String("podStatusBefore", podStatusBefore),
 				zap.String("podStatusCurrent", string(pod.Status.Phase)))
-			if oldPod == nil || !common.Equals(common.GetPodResource(oldPod), common.GetPodResource(pod)) {
+			if oldPod == nil || (pod.DeletionTimestamp == nil && !common.Equals(common.GetPodResource(oldPod), common.GetPodResource(pod))) {
 				allocReq := common.CreateAllocationForForeignPod(pod, ctx.IsPodPreemptSelfAllowed(pod))
 				if err := ctx.apiProvider.GetAPIs().SchedulerAPI.UpdateAllocation(allocReq); err != nil {
 					log.Log(log.ShimContext).Error("failed to add foreign allocation to the core",
@@ -551,6 +561,69 @@ func (ctx *Context) deleteForeignPod(pod *v1.Pod) {
 
 	log.Log(log.ShimContext).Debug("removing pod from cache", zap.String("podName", pod.Name))
 	ctx.schedulerCache.RemovePod(pod)
+}
+
+func (ctx *Context) PreemptForeignPod(stopCtx context.Context, allocationKey, message string) {
+	pod := ctx.schedulerCache.GetPod(allocationKey)
+	if pod == nil {
+		log.Log(log.ShimContext).Debug("unable to preempt foreign pod: not found in cache",
+			zap.String("allocationKey", allocationKey))
+		return
+	}
+
+	podCopy := pod.DeepCopy()
+	eventMsg := "Pod preempted by YuniKorn scheduler"
+	if message != "" {
+		eventMsg = fmt.Sprintf("Pod preempted by YuniKorn scheduler: %s", message)
+	}
+	events.GetRecorder().Eventf(podCopy.DeepCopy(), nil, v1.EventTypeNormal, "Preempted", "Preempted", "%s", eventMsg)
+
+	go func(targetPod *v1.Pod) {
+		var lastErr error
+		err := wait.ExponentialBackoffWithContext(stopCtx, foreignPodDeleteBackoff, func(reqCtx context.Context) (bool, error) {
+			deleteErr := ctx.apiProvider.GetAPIs().KubeClient.Delete(reqCtx, targetPod)
+			if deleteErr == nil {
+				log.Log(log.ShimContext).Info("preempted foreign pod",
+					zap.String("namespace", targetPod.Namespace),
+					zap.String("podName", targetPod.Name),
+					zap.String("allocationKey", allocationKey))
+				return true, nil
+			}
+			if apierrors.IsNotFound(deleteErr) || apierrors.IsConflict(deleteErr) || apierrors.IsGone(deleteErr) {
+				log.Log(log.ShimContext).Debug("foreign pod already deleted or replaced during preemption",
+					zap.String("namespace", targetPod.Namespace),
+					zap.String("podName", targetPod.Name),
+					zap.String("allocationKey", allocationKey),
+					zap.Error(deleteErr))
+				return true, nil
+			}
+			lastErr = deleteErr
+			log.Log(log.ShimContext).Warn("failed to delete preempted foreign pod, retrying",
+				zap.String("namespace", targetPod.Namespace),
+				zap.String("podName", targetPod.Name),
+				zap.String("allocationKey", allocationKey),
+				zap.Error(deleteErr))
+			return false, nil
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				log.Log(log.ShimContext).Info("foreign pod preemption delete aborted due to context cancellation",
+					zap.String("namespace", targetPod.Namespace),
+					zap.String("podName", targetPod.Name),
+					zap.String("allocationKey", allocationKey),
+					zap.Error(err))
+				return
+			}
+			if wait.Interrupted(err) && lastErr != nil {
+				err = lastErr
+			}
+			log.Log(log.ShimContext).Error("failed to delete preempted foreign pod after retries",
+				zap.String("namespace", targetPod.Namespace),
+				zap.String("podName", targetPod.Name),
+				zap.String("allocationKey", allocationKey),
+				zap.Error(err))
+		}
+	}(podCopy)
 }
 
 // filter configMap for the scheduler

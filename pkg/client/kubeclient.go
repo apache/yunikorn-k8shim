@@ -138,11 +138,16 @@ func (nc SchedulerKubeClient) Create(ctx context.Context, pod *v1.Pod) (*v1.Pod,
 }
 
 func (nc SchedulerKubeClient) Delete(ctx context.Context, pod *v1.Pod) error {
-	if err := nc.clientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, apis.DeleteOptions{}); err != nil {
-		if !errors.IsNotFound(err) {
+	var opts apis.DeleteOptions
+	if pod.UID != "" {
+		opts.Preconditions = &apis.Preconditions{UID: &pod.UID}
+	}
+	if err := nc.clientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, opts); err != nil {
+		if !errors.IsNotFound(err) && !errors.IsConflict(err) && !errors.IsGone(err) {
 			log.Log(log.ShimClient).Warn("failed to delete pod",
 				zap.String("namespace", pod.Namespace),
 				zap.String("podName", pod.Name),
+				zap.String("podUID", string(pod.UID)),
 				zap.Error(err))
 		}
 		return err

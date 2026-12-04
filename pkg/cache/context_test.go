@@ -19,7 +19,9 @@
 package cache
 
 import (
+	stdctx "context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -29,9 +31,12 @@ import (
 	"gotest.tools/v3/assert"
 	v1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -962,6 +967,196 @@ func TestDeleteForeignPod(t *testing.T) {
 	assert.Equal(t, si.TerminationType_STOPPED_BY_RM, allocRequest.Releases.AllocationsToRelease[0].TerminationType)
 	pod := context.schedulerCache.GetPod(string(pod1.UID))
 	assert.Assert(t, pod == nil, "deleted pod found in cache")
+}
+
+func TestPreemptForeignPod(t *testing.T) {
+	context, apiProvider := initContextAndAPIProviderForTest()
+	context.schedulerCache.UpdateNode(nodeForTest(Host1, "10G", "10"))
+	recorder := k8sEvents.NewFakeRecorder(1024)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+
+	var allocRequests []*si.AllocationRequest
+	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+		allocRequests = append(allocRequests, request)
+		return nil
+	})
+
+	var deletedPod atomic.Pointer[v1.Pod]
+	apiProvider.MockDeleteFn(func(pod *v1.Pod) error {
+		deletedPod.Store(pod)
+		return nil
+	})
+
+	pod1 := foreignPod(podForeignName, "1G", "500m")
+	pod1.UID = podForeignUID
+	pod1.Status.Phase = v1.PodRunning
+	pod1.Spec.NodeName = Host1
+	context.AddPod(pod1)
+	allocRequests = nil
+
+	context.PreemptForeignPod(t.Context(), podForeignUID, "preempting for ask-1")
+
+	err := utils.WaitForCondition(func() bool {
+		return deletedPod.Load() != nil
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "expected KubeClient.Delete to be invoked for foreign pod")
+	assert.Equal(t, podForeignName, deletedPod.Load().Name)
+	assert.Equal(t, types.UID(podForeignUID), deletedPod.Load().UID)
+
+	err = utils.WaitForCondition(func() bool {
+		return len(recorder.Events) == 1
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "expected Preempted event to be emitted")
+	ev := <-recorder.Events
+	assert.Assert(t, strings.Contains(ev, "Preempted"), "expected Preempted reason in event, got: %s", ev)
+	assert.Assert(t, strings.Contains(ev, "preempting for ask-1"), "expected message in event, got: %s", ev)
+
+	// Pod must stay in schedulerCache until K8s confirms termination/deletion
+	assert.Assert(t, context.schedulerCache.GetPod(podForeignUID) != nil, "foreign pod must remain in schedulerCache until informer confirms termination")
+	assert.Equal(t, 0, len(allocRequests), "release must not be sent before K8s confirms pod termination")
+
+	// Simulate K8s informer reporting pod termination -> triggers cache removal & core release
+	pod1Terminated := pod1.DeepCopy()
+	pod1Terminated.Status.Phase = v1.PodFailed
+	context.UpdatePod(pod1, pod1Terminated)
+
+	assert.Assert(t, context.schedulerCache.GetPod(podForeignUID) == nil, "terminated foreign pod should be removed from schedulerCache")
+	assert.Equal(t, 1, len(allocRequests), "expected release request to core after pod terminated")
+	assert.Assert(t, allocRequests[0].Releases != nil)
+	assert.Equal(t, podForeignUID, allocRequests[0].Releases.AllocationsToRelease[0].AllocationKey)
+	assert.Equal(t, "", allocRequests[0].Releases.AllocationsToRelease[0].ApplicationID)
+}
+
+func TestPreemptForeignPod_RetryAndTerminalErrors(t *testing.T) {
+	origBackoff := foreignPodDeleteBackoff
+	foreignPodDeleteBackoff = wait.Backoff{
+		Steps:    4,
+		Duration: 5 * time.Millisecond,
+		Factor:   1.5,
+		Cap:      50 * time.Millisecond,
+	}
+	t.Cleanup(func() {
+		foreignPodDeleteBackoff = origBackoff
+	})
+
+	t.Run("retries transient error until success", func(t *testing.T) {
+		context, apiProvider := initContextAndAPIProviderForTest()
+		pod := foreignPod(podForeignName, "1G", "500m")
+		pod.UID = podForeignUID
+		pod.Status.Phase = v1.PodRunning
+		pod.Spec.NodeName = Host1
+		context.AddPod(pod)
+
+		var attempts atomic.Int32
+		apiProvider.MockDeleteFn(func(_ *v1.Pod) error {
+			if attempts.Add(1) < 3 {
+				return errors.New("temporary apiserver error")
+			}
+			return nil
+		})
+
+		context.PreemptForeignPod(t.Context(), podForeignUID, "")
+		err := utils.WaitForCondition(func() bool {
+			return attempts.Load() == 3
+		}, 5*time.Millisecond, time.Second)
+		assert.NilError(t, err, "expected transient Delete error to be retried until attempt 3")
+	})
+
+	t.Run("does not retry on NotFound or Conflict", func(t *testing.T) {
+		for _, termErr := range []error{
+			apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, podForeignName),
+			apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, podForeignName, nil),
+		} {
+			context, apiProvider := initContextAndAPIProviderForTest()
+			pod := foreignPod(podForeignName, "1G", "500m")
+			pod.UID = podForeignUID
+			pod.Status.Phase = v1.PodRunning
+			pod.Spec.NodeName = Host1
+			context.AddPod(pod)
+
+			var attempts atomic.Int32
+			done := make(chan struct{})
+			apiProvider.MockDeleteFn(func(_ *v1.Pod) error {
+				attempts.Add(1)
+				close(done)
+				return termErr
+			})
+
+			context.PreemptForeignPod(t.Context(), podForeignUID, "")
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("Delete was not invoked")
+			}
+			time.Sleep(30 * time.Millisecond)
+			assert.Equal(t, int32(1), attempts.Load(), "terminal error %v must not be retried", termErr)
+		}
+	})
+
+	t.Run("missing pod in cache is a safe no-op", func(t *testing.T) {
+		context, apiProvider := initContextAndAPIProviderForTest()
+		var attempts atomic.Int32
+		apiProvider.MockDeleteFn(func(_ *v1.Pod) error {
+			attempts.Add(1)
+			return nil
+		})
+		context.PreemptForeignPod(t.Context(), "non-existent-uid", "")
+		time.Sleep(20 * time.Millisecond)
+		assert.Equal(t, int32(0), attempts.Load())
+	})
+
+	t.Run("aborts retries when stopCtx is canceled", func(t *testing.T) {
+		context, apiProvider := initContextAndAPIProviderForTest()
+		pod := foreignPod(podForeignName, "1G", "500m")
+		pod.UID = podForeignUID
+		pod.Status.Phase = v1.PodRunning
+		pod.Spec.NodeName = Host1
+		context.AddPod(pod)
+
+		stopCtx, cancel := stdctx.WithCancel(t.Context())
+		cancel()
+
+		var attempts atomic.Int32
+		apiProvider.MockDeleteFn(func(_ *v1.Pod) error {
+			attempts.Add(1)
+			return errors.New("should not run when canceled")
+		})
+		context.PreemptForeignPod(stopCtx, podForeignUID, "")
+		time.Sleep(30 * time.Millisecond)
+		assert.Equal(t, int32(0), attempts.Load())
+	})
+}
+
+func TestUpdateForeignPod_TerminatingSkipsResourceUpdate(t *testing.T) {
+	context, apiProvider := initContextAndAPIProviderForTest()
+	context.schedulerCache.UpdateNode(nodeForTest(Host1, "10G", "10"))
+
+	var allocRequests []*si.AllocationRequest
+	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+		allocRequests = append(allocRequests, request)
+		return nil
+	})
+
+	pod1 := foreignPod(podForeignName, "1G", "500m")
+	pod1.UID = podForeignUID
+	pod1.Status.Phase = v1.PodRunning
+	pod1.Spec.NodeName = Host1
+	context.AddPod(pod1)
+	assert.Equal(t, 1, len(allocRequests))
+	allocRequests = nil
+
+	// Pod gets DeletionTimestamp and an in-place resource change while still Running:
+	// must NOT send a new Allocation update to core that could overwrite preempted state.
+	now := apis.Now()
+	pod1Terminating := foreignPod(podForeignName, "2G", "1000m")
+	pod1Terminating.UID = podForeignUID
+	pod1Terminating.Status.Phase = v1.PodRunning
+	pod1Terminating.Spec.NodeName = Host1
+	pod1Terminating.DeletionTimestamp = &now
+	context.UpdatePod(pod1, pod1Terminating)
+	assert.Equal(t, 0, len(allocRequests), "terminating foreign pod must not send resource update to core")
+	assert.Assert(t, context.schedulerCache.GetPod(podForeignUID) != nil, "terminating foreign pod should remain in cache")
 }
 
 func TestAddTaskRejectsLatePlaceholder(t *testing.T) {

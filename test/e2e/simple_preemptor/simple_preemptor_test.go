@@ -25,8 +25,11 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	tests "github.com/apache/yunikorn-k8shim/test/e2e"
 	"github.com/apache/yunikorn-k8shim/test/e2e/framework/helpers/common"
 	"github.com/apache/yunikorn-k8shim/test/e2e/framework/helpers/k8s"
@@ -125,6 +128,127 @@ var _ = ginkgo.Describe("SimplePreemptor", func() {
 		err = kClient.WaitForPodEvent(dev, "sleepjob4", "Killing", 60*time.Second)
 		gomega.Ω(err).NotTo(gomega.HaveOccurred())
 
+	})
+
+	ginkgo.It("Verify_foreign_pod_required_node_preemption", func() {
+		foreignNS := "foreign-" + common.RandSeq(5)
+		ginkgo.By("Creating YuniKorn-bypassed namespace for foreign pods: " + foreignNS)
+		_, err := kClient.CreateNamespace(foreignNS, map[string]string{
+			constants.AnnotationEnableYuniKorn: constants.False,
+		})
+		gomega.Ω(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(func() {
+			tests.DumpClusterInfoIfSpecFailed(suiteName, []string{foreignNS})
+			gomega.Ω(kClient.TearDownNamespace(foreignNS)).To(gomega.Succeed())
+		})
+
+		foreignLowPC := schedulingv1.PriorityClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "foreign-ds-low-" + common.RandSeq(4)},
+			Value:      10,
+		}
+		ykDSHighPC := schedulingv1.PriorityClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "yk-ds-high-" + common.RandSeq(4)},
+			Value:      1000,
+		}
+		_, err = kClient.CreatePriorityClass(&foreignLowPC)
+		gomega.Ω(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(func() { gomega.Ω(kClient.DeletePriorityClass(foreignLowPC.Name)).To(gomega.Succeed()) })
+		_, err = kClient.CreatePriorityClass(&ykDSHighPC)
+		gomega.Ω(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(func() { gomega.Ω(kClient.DeletePriorityClass(ykDSHighPC.Name)).To(gomega.Succeed()) })
+
+		// Occupy Worker1 with 2 opted-out foreign pods and 1 preemptable foreign pod via default-scheduler
+		foreignConfigs := []struct {
+			name     string
+			optedOut k8s.AllowPreemptOpted
+		}{
+			{"foreign-opted-out-1", k8s.Deny},
+			{"foreign-opted-out-2", k8s.Deny},
+			{"foreign-victim", k8s.Allow},
+		}
+		var victimUID string
+		for _, cfg := range foreignConfigs {
+			fPod, podErr := k8s.InitSleepPod(k8s.SleepPodConfig{
+				Name:     cfg.name,
+				NS:       foreignNS,
+				Mem:      sleepPodMemLimit1,
+				Time:     600,
+				Optedout: cfg.optedOut,
+				Labels:   map[string]string{"app": cfg.name},
+			})
+			gomega.Ω(podErr).NotTo(gomega.HaveOccurred())
+			fPod.Spec.SchedulerName = v1.DefaultSchedulerName
+			fPod.Spec.PriorityClassName = foreignLowPC.Name
+			fPod.Spec.NodeSelector = map[string]string{v1.LabelHostname: Worker1}
+			delete(fPod.Labels, "applicationId")
+
+			created, createErr := kClient.CreatePod(fPod, foreignNS)
+			gomega.Ω(createErr).NotTo(gomega.HaveOccurred())
+			if cfg.name == "foreign-victim" {
+				victimUID = string(created.UID)
+			}
+			gomega.Ω(kClient.WaitForPodRunning(foreignNS, cfg.name, 60*time.Second)).To(gomega.Succeed())
+		}
+
+		ginkgo.By("Waiting for YuniKorn core to track foreign-victim on Worker1")
+		gomega.Eventually(func() bool {
+			nodesDAO, nErr := restClient.GetNodes(constants.DefaultPartition)
+			if nErr != nil || nodesDAO == nil {
+				return false
+			}
+			for _, n := range *nodesDAO {
+				if n.NodeID != Worker1 {
+					continue
+				}
+				for _, fa := range n.ForeignAllocations {
+					if fa.AllocationKey == victimUID {
+						return true
+					}
+				}
+			}
+			return false
+		}, 30*time.Second, time.Second).Should(gomega.BeTrue())
+
+		ginkgo.By("Deploying higher-priority YuniKorn required-node pod targeting Worker1")
+		dsPodObj, podErr := k8s.InitSleepPod(k8s.SleepPodConfig{
+			Name:         "yk-required-node-pod",
+			NS:           dev,
+			Mem:          sleepPodMemLimit1,
+			Time:         600,
+			RequiredNode: Worker1,
+		})
+		gomega.Ω(podErr).NotTo(gomega.HaveOccurred())
+		dsPodObj.Spec.PriorityClassName = ykDSHighPC.Name
+		dsCreated, err := kClient.CreatePod(dsPodObj, dev)
+		gomega.Ω(err).NotTo(gomega.HaveOccurred())
+
+		gomega.Ω(kClient.WaitForPodRunning(dev, dsCreated.Name, 60*time.Second)).To(gomega.Succeed())
+
+		ginkgo.By("Verifying foreign-victim was preempted and deleted while opted-out foreign pods remain running")
+		gomega.Ω(kClient.WaitForPodEvent(foreignNS, "foreign-victim", "Preempted", 60*time.Second)).To(gomega.Succeed())
+		gomega.Ω(kClient.WaitForPodTerminated(foreignNS, "foreign-victim", 60*time.Second)).To(gomega.Succeed())
+
+		for _, kept := range []string{"foreign-opted-out-1", "foreign-opted-out-2"} {
+			keptPod, getErr := kClient.GetPod(kept, foreignNS)
+			gomega.Ω(getErr).NotTo(gomega.HaveOccurred())
+			gomega.Ω(keptPod.DeletionTimestamp).To(gomega.BeNil())
+			gomega.Ω(keptPod.Status.Phase).To(gomega.Equal(v1.PodRunning))
+		}
+
+		gomega.Eventually(func() bool {
+			nodesDAO, nErr := restClient.GetNodes(constants.DefaultPartition)
+			if nErr != nil || nodesDAO == nil {
+				return false
+			}
+			for _, n := range *nodesDAO {
+				for _, fa := range n.ForeignAllocations {
+					if fa.AllocationKey == victimUID {
+						return false
+					}
+				}
+			}
+			return true
+		}, 30*time.Second, time.Second).Should(gomega.BeTrue(), "preempted foreign allocation should be removed from YuniKorn core")
 	})
 
 	ginkgo.AfterEach(func() {

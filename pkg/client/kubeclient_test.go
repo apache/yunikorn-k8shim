@@ -29,7 +29,10 @@ import (
 
 	"gotest.tools/v3/assert"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -140,4 +143,80 @@ func TestSchedulerKubeClientPlaceholderRequestsCancellation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSchedulerKubeClientDeleteUIDPrecondition(t *testing.T) {
+	t.Run("sets UID precondition when pod UID is present", func(t *testing.T) {
+		var gotOpts apis.DeleteOptions
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodDelete, r.Method)
+			assert.Equal(t, "/api/v1/namespaces/default/pods/foreign-1", r.URL.Path)
+			assert.NilError(t, json.NewDecoder(r.Body).Decode(&gotOpts))
+			w.Header().Set("Content-Type", "application/json")
+			assert.NilError(t, json.NewEncoder(w).Encode(&apis.Status{Status: apis.StatusSuccess}))
+		}))
+		t.Cleanup(server.Close)
+
+		kubeClient := SchedulerKubeClient{clientSet: kubernetes.NewForConfigOrDie(&rest.Config{
+			Host:          server.URL,
+			ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+		})}
+		pod := &v1.Pod{
+			ObjectMeta: apis.ObjectMeta{
+				Namespace: "default",
+				Name:      "foreign-1",
+				UID:       types.UID("uid-foreign-1"),
+			},
+		}
+		assert.NilError(t, kubeClient.Delete(t.Context(), pod))
+		assert.Assert(t, gotOpts.Preconditions != nil, "expected DeleteOptions.Preconditions to be populated")
+		assert.Assert(t, gotOpts.Preconditions.UID != nil, "expected DeleteOptions.Preconditions.UID to be populated")
+		assert.Equal(t, types.UID("uid-foreign-1"), *gotOpts.Preconditions.UID)
+	})
+
+	t.Run("omits UID precondition when pod UID is empty", func(t *testing.T) {
+		var gotOpts apis.DeleteOptions
+		var rawBody []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodDelete, r.Method)
+			var err error
+			rawBody, err = io.ReadAll(r.Body)
+			assert.NilError(t, err)
+			if len(rawBody) > 0 {
+				assert.NilError(t, json.Unmarshal(rawBody, &gotOpts))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			assert.NilError(t, json.NewEncoder(w).Encode(&apis.Status{Status: apis.StatusSuccess}))
+		}))
+		t.Cleanup(server.Close)
+
+		kubeClient := SchedulerKubeClient{clientSet: kubernetes.NewForConfigOrDie(&rest.Config{
+			Host:          server.URL,
+			ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+		})}
+		pod := &v1.Pod{ObjectMeta: apis.ObjectMeta{Namespace: "default", Name: "pod-no-uid"}}
+		assert.NilError(t, kubeClient.Delete(t.Context(), pod))
+		assert.Assert(t, gotOpts.Preconditions == nil, "expected nil Preconditions when UID is empty")
+	})
+
+	t.Run("propagates NotFound and Conflict errors cleanly", func(t *testing.T) {
+		statusErr := apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "foreign-1", nil)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			assert.NilError(t, json.NewEncoder(w).Encode(&statusErr.ErrStatus))
+		}))
+		t.Cleanup(server.Close)
+
+		kubeClient := SchedulerKubeClient{clientSet: kubernetes.NewForConfigOrDie(&rest.Config{Host: server.URL})}
+		pod := &v1.Pod{
+			ObjectMeta: apis.ObjectMeta{
+				Namespace: "default",
+				Name:      "foreign-1",
+				UID:       types.UID("uid-stale"),
+			},
+		}
+		err := kubeClient.Delete(t.Context(), pod)
+		assert.Assert(t, apierrors.IsConflict(err), "expected Conflict error, got: %v", err)
+	})
 }
