@@ -31,25 +31,24 @@ type nodeInfoListerImpl struct {
 }
 
 func (n nodeInfoListerImpl) List() ([]fwk.NodeInfo, error) {
-	return n.cache.GetNodesInfo(), nil
+	return n.cache.GetSnapshot().GetNodesInfo(), nil
 }
 
 func (n nodeInfoListerImpl) HavePodsWithAffinityList() ([]fwk.NodeInfo, error) {
-	return n.cache.GetNodesInfoPodsWithAffinity(), nil
+	return n.cache.GetSnapshot().GetNodesInfoPodsWithAffinity(), nil
 }
 
 func (n nodeInfoListerImpl) HavePodsWithRequiredAntiAffinityList() ([]fwk.NodeInfo, error) {
-	return n.cache.GetNodesInfoPodsWithReqAntiAffinity(), nil
+	return n.cache.GetSnapshot().GetNodesInfoPodsWithReqAntiAffinity(), nil
 }
 
 func (n *nodeInfoListerImpl) HavePodsWithRequiredNonHostScopedAntiAffinityList() ([]fwk.NodeInfo, error) {
-	return n.cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity(), nil
+	return n.cache.GetSnapshot().GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity(), nil
 }
 
 func (n nodeInfoListerImpl) Get(nodeName string) (fwk.NodeInfo, error) {
-	nodes := n.cache.GetNodesInfoMap()
-	node, ok := nodes[nodeName]
-	if !ok {
+	node := n.cache.GetSnapshot().GetNode(nodeName)
+	if node == nil {
 		return nil, errors.New("node not found")
 	}
 	return node, nil
@@ -57,8 +56,8 @@ func (n nodeInfoListerImpl) Get(nodeName string) (fwk.NodeInfo, error) {
 
 var _ fwk.NodeInfoLister = &nodeInfoListerImpl{}
 
-// NewNodeInfoLister returns a new NodeInfoLister which references the scheduler cache. The returned lister is
-// not safe for access without acquiring the scheduler cache read lock first.
+// NewNodeInfoLister returns a new NodeInfoLister which reads from the scheduler cache's
+// immutable CacheSnapshot without requiring callers to hold the scheduler cache lock.
 func NewNodeInfoLister(cache *external.SchedulerCache) fwk.NodeInfoLister {
 	nl := &nodeInfoListerImpl{
 		cache: cache,
