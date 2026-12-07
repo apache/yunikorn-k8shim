@@ -19,6 +19,7 @@
 package client
 
 import (
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -149,6 +150,8 @@ func (c *Clients) Run(stopCh <-chan struct{}) {
 	}
 }
 
+// IsFeatureEnabled returns the default state of the feature for the K8s server version.
+// The K8s client-go defaults are not used as the client-go version can differ from the server version.
 func (c *Clients) IsFeatureEnabled(fName featuregate.Feature) bool {
 	if c.testMode {
 		return true
@@ -157,17 +160,22 @@ func (c *Clients) IsFeatureEnabled(fName featuregate.Feature) bool {
 	if parsedServerVersion == nil || err != nil {
 		return false
 	}
-	for featureName, versionedSpecs := range feature.DefaultMutableFeatureGate.GetAllVersioned() {
-		if featureName == fName {
-			for _, versionedSpec := range versionedSpecs {
-				if versionedSpec.LockToDefault && parsedServerVersion.GreaterThan(versionedSpec.Version) {
-					return true
-				}
-				if versionedSpec.Version.EqualTo(parsedServerVersion) && versionedSpec.Default {
-					return true
-				}
-			}
+	return isEnabledAtVersion(feature.DefaultMutableFeatureGate.GetAllVersioned()[fName], parsedServerVersion)
+}
+
+// isEnabledAtVersion returns the default of the latest feature spec that applies to the version, as the K8s feature
+// gate does. A spec is skipped if it requires a newer minimum compatibility version than the K8s default, which is
+// one minor version below the version.
+func isEnabledAtVersion(specs featuregate.VersionedSpecs, ver *version.Version) bool {
+	minCompatibilityVersion := ver.SubtractMinor(1)
+	for _, spec := range slices.Backward(specs) {
+		if spec.Version.GreaterThan(ver) {
+			continue
 		}
+		if spec.MinCompatibilityVersion != nil && minCompatibilityVersion.LessThan(spec.MinCompatibilityVersion) {
+			continue
+		}
+		return spec.Default
 	}
 	return false
 }
