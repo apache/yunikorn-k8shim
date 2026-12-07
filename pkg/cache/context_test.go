@@ -32,6 +32,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apiresourcev1 "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,10 +43,14 @@ import (
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	k8sEvents "k8s.io/client-go/tools/events"
+	storagehelpers "k8s.io/component-helpers/storage/volume"
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	schedfeature "k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 
 	"github.com/apache/yunikorn-k8shim/pkg/cache/external"
@@ -2983,6 +2988,116 @@ func TestRevertPodVolumeAssumptions(t *testing.T) {
 				// consume CompleteTask before stopping the dispatcher so it cannot reach the next test
 				err := utils.WaitForCondition(func() bool { return appTask.GetTaskState() == TaskStates().Completed }, 10*time.Millisecond, time.Second)
 				assert.NilError(t, err, "CompleteTask was not handled")
+			}
+		})
+	}
+}
+
+// initVolumeBindTest returns a context with the k8s volume binder on a fake clientset, one PV and two
+// unbound claims, "pvc-static" for that PV and "pvc-dynamic" to provision.
+func initVolumeBindTest(t *testing.T, pods ...*v1.Pod) (*Context, *fake.Clientset) {
+	objects := []runtime.Object{
+		&storagev1.StorageClass{ObjectMeta: apis.ObjectMeta{Name: "static"},
+			Provisioner: "kubernetes.io/no-provisioner", VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer)},
+		&storagev1.StorageClass{ObjectMeta: apis.ObjectMeta{Name: "dynamic"},
+			Provisioner: "example.com/csi", VolumeBindingMode: new(storagev1.VolumeBindingWaitForFirstConsumer)},
+		&v1.PersistentVolume{
+			ObjectMeta: apis.ObjectMeta{Name: "pv", ResourceVersion: "1"},
+			Spec: v1.PersistentVolumeSpec{
+				Capacity:               v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Gi")},
+				AccessModes:            []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				StorageClassName:       "static",
+				PersistentVolumeSource: v1.PersistentVolumeSource{NFS: &v1.NFSVolumeSource{Server: "nfs", Path: "/pv"}},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeAvailable},
+		},
+	}
+	for _, class := range []string{"static", "dynamic"} {
+		objects = append(objects, &v1.PersistentVolumeClaim{
+			ObjectMeta: apis.ObjectMeta{Name: "pvc-" + class, Namespace: namespace, UID: types.UID("uid-pvc-" + class), ResourceVersion: "1"},
+			Spec: v1.PersistentVolumeClaimSpec{
+				AccessModes:      []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
+				Resources:        v1.VolumeResourceRequirements{Requests: v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Gi")}},
+				StorageClassName: new(class),
+			},
+		})
+	}
+	clientSet := fake.NewClientset(objects...)
+	factory := informers.NewSharedInformerFactory(clientSet, 0)
+	// the bind returns right after the API calls instead of waiting for a PV controller
+	binder, err := volumebinding.NewVolumeBinder(klog.NewKlogr(), clientSet, schedfeature.Features{},
+		factory.Core().V1().Pods(), factory.Core().V1().Nodes(), factory.Storage().V1().CSINodes(),
+		factory.Core().V1().PersistentVolumeClaims(), factory.Core().V1().PersistentVolumes(), factory.Storage().V1().StorageClasses(),
+		volumebinding.CapacityCheck{CSIDriverInformer: factory.Storage().V1().CSIDrivers(), CSIStorageCapacityInformer: factory.Storage().V1().CSIStorageCapacities()},
+		time.Millisecond)
+	assert.NilError(t, err)
+	factory.Start(t.Context().Done())
+	for informer, synced := range factory.WaitForCacheSync(t.Context().Done()) {
+		assert.Assert(t, synced, "informer %v not synced", informer)
+	}
+	t.Cleanup(factory.Shutdown)
+
+	context := initContextForTest()
+	setVolumeBinder(context, binder)
+	context.schedulerCache.UpdateNode(&v1.Node{ObjectMeta: apis.ObjectMeta{Name: fakeNodeName}})
+	for _, pod := range pods {
+		context.schedulerCache.UpdatePod(pod)
+	}
+	return context, clientSet
+}
+
+// TestBindPodVolumesAssumesAgain verifies that the bind writes the binding of a claim whose
+// assumption a failed BindPodVolumes call or the revert of another pod removed.
+func TestBindPodVolumesAssumesAgain(t *testing.T) {
+	failFirstUpdate := func(resource string) func(t *testing.T, ctx *Context, clientSet *fake.Clientset, pod *v1.Pod) {
+		return func(t *testing.T, ctx *Context, clientSet *fake.Clientset, pod *v1.Pod) {
+			failed := false
+			clientSet.PrependReactor("update", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+				if failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, fmt.Errorf("update failed")
+			})
+			assert.ErrorContains(t, ctx.bindPodVolumes(pod), "update failed")
+		}
+	}
+	// pod2 shares the claim, and its revert removes the assumption pod1 relies on
+	revertOtherPod := func(t *testing.T, ctx *Context, _ *fake.Clientset, _ *v1.Pod) {
+		assert.NilError(t, ctx.AssumePod(pod2UID, fakeNodeName))
+		ctx.revertPodVolumeAssumptions(pod2UID)
+	}
+	tests := []struct {
+		name  string
+		claim string
+		drop  func(t *testing.T, ctx *Context, clientSet *fake.Clientset, pod *v1.Pod)
+	}{
+		{name: "static PV after an API error", claim: "pvc-static", drop: failFirstUpdate("persistentvolumes")},
+		{name: "dynamic claim after an API error", claim: "pvc-dynamic", drop: failFirstUpdate("persistentvolumeclaims")},
+		{name: "static PV after the revert of a pod with the same claim", claim: "pvc-static", drop: revertOtherPod},
+		{name: "dynamic claim after the revert of a pod with the same claim", claim: "pvc-dynamic", drop: revertOtherPod},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			volume := v1.Volume{Name: "data", VolumeSource: v1.VolumeSource{
+				PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: tt.claim}}}
+			pod1 := newPodHelper(podName1, namespace, pod1UID, "", appID, v1.PodPending)
+			pod1.Spec.Volumes = []v1.Volume{volume}
+			pod2 := newPodHelper(podName2, namespace, pod2UID, "", appID, v1.PodPending)
+			pod2.Spec.Volumes = []v1.Volume{volume}
+			context, clientSet := initVolumeBindTest(t, pod1, pod2)
+			assert.NilError(t, context.AssumePod(pod1UID, fakeNodeName))
+
+			tt.drop(t, context, clientSet, pod1)
+			assert.ErrorContains(t, context.bindPodVolumes(pod1), "context deadline exceeded", "only the wait for the PV controller should fail")
+			if tt.claim == "pvc-static" {
+				pv, err := clientSet.CoreV1().PersistentVolumes().Get(t.Context(), "pv", apis.GetOptions{})
+				assert.NilError(t, err)
+				assert.Assert(t, pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.Name == tt.claim, "PV not bound to the claim")
+			} else {
+				pvc, err := clientSet.CoreV1().PersistentVolumeClaims(namespace).Get(t.Context(), tt.claim, apis.GetOptions{})
+				assert.NilError(t, err)
+				assert.Equal(t, pvc.Annotations[storagehelpers.AnnSelectedNode], fakeNodeName, "claim not given the node to provision on")
 			}
 		})
 	}
