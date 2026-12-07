@@ -580,7 +580,7 @@ func (ctx *Context) PreemptForeignPod(stopCtx context.Context, allocationKey, me
 	if message != "" {
 		eventMsg = fmt.Sprintf("Pod preempted by YuniKorn scheduler: %s", message)
 	}
-	events.GetRecorder().Eventf(podCopy.DeepCopy(), nil, v1.EventTypeNormal, "Preempted", "Preempted", "%s", eventMsg)
+	events.GetRecorder().Eventf(podCopy, nil, v1.EventTypeNormal, "Preempted", "Preempted", "%s", eventMsg)
 
 	backoff := ctx.foreignPodDeleteBackoff
 	go func(targetPod *v1.Pod) {
