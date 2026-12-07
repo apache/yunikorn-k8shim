@@ -32,6 +32,7 @@ import (
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
@@ -3080,13 +3081,16 @@ func TestNewContextDisablesDRADeviceBindingConditions(t *testing.T) {
 	}
 }
 
-// newDRAContextForTest returns a context whose DRA plugin sees one claim and one device on Host1.
-func newDRAContextForTest(t *testing.T, bindingConditions []string) *Context {
+// newDRAContextForTest returns a context whose DRA plugin sees one device on Host1 and the claims, one named "claim" if none are given.
+func newDRAContextForTest(t *testing.T, bindingConditions []string, claims ...string) *Context {
 	device := apiresourcev1.Device{Name: "gpu-0", BindingConditions: bindingConditions}
 	if len(bindingConditions) > 0 {
 		device.BindingFailureConditions = []string{"failed"}
 	}
-	clientSet := fake.NewClientset(
+	if len(claims) == 0 {
+		claims = []string{"claim"}
+	}
+	objects := []runtime.Object{
 		&apiresourcev1.DeviceClass{
 			ObjectMeta: apis.ObjectMeta{Name: "gpu"},
 			Spec: apiresourcev1.DeviceClassSpec{Selectors: []apiresourcev1.DeviceSelector{{
@@ -3102,8 +3106,10 @@ func newDRAContextForTest(t *testing.T, bindingConditions []string) *Context {
 				Devices:  []apiresourcev1.Device{device},
 			},
 		},
-		&apiresourcev1.ResourceClaim{
-			ObjectMeta: apis.ObjectMeta{Name: "claim", Namespace: "default"},
+	}
+	for _, name := range claims {
+		objects = append(objects, &apiresourcev1.ResourceClaim{
+			ObjectMeta: apis.ObjectMeta{Name: name, Namespace: "default", UID: types.UID("uid-" + name)},
 			Spec: apiresourcev1.ResourceClaimSpec{Devices: apiresourcev1.DeviceClaim{Requests: []apiresourcev1.DeviceRequest{{
 				Name: "gpu",
 				Exactly: &apiresourcev1.ExactDeviceRequest{
@@ -3112,9 +3118,9 @@ func newDRAContextForTest(t *testing.T, bindingConditions []string) *Context {
 					Count:           1,
 				},
 			}}}},
-		},
-	)
-	informerFactory := informers.NewSharedInformerFactory(clientSet, 0)
+		})
+	}
+	informerFactory := informers.NewSharedInformerFactory(fake.NewClientset(objects...), 0)
 	apiProvider := client.NewMockedAPIProvider(false)
 	clients := apiProvider.GetAPIs()
 	clients.InformerFactory = informerFactory
