@@ -118,6 +118,13 @@ func (callback *AsyncRMCallback) UpdateAllocation(response *si.AllocationRespons
 			// delete the cycle state
 			callback.context.schedulerCache.DeleteCycleState(task.GetTaskPod())
 		} else {
+			if len(task.GetTaskPod().Spec.ResourceClaims) > 0 {
+				// the scheduling loop waits for this call when it allocates the pod, so the next pod sees the reserved devices
+				if cycleState, ok := task.reserveDRA(alloc.NodeID); !ok {
+					task.rollbackOnReserveFailure(alloc.AllocationKey, alloc.NodeID, cycleState)
+					continue
+				}
+			}
 			ev := NewAllocateTaskEvent(alloc.ApplicationID, task.taskID, alloc.AllocationKey, alloc.NodeID)
 			dispatcher.Dispatch(ev)
 		}

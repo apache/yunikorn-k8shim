@@ -22,6 +22,7 @@ import (
 	ctx "context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,10 +30,12 @@ import (
 
 	"gotest.tools/v3/assert"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
+	"github.com/apache/yunikorn-k8shim/pkg/cache/external"
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	"github.com/apache/yunikorn-k8shim/pkg/common/events"
@@ -257,6 +260,256 @@ func TestUpdateAllocation_NewTask_PodAlreadyAssigned(t *testing.T) {
 	assert.Equal(t, TaskStates().Bound, task.GetTaskState())
 	assert.Equal(t, fakeNodeName, task.nodeName)
 	assert.Equal(t, TaskSchedAllocated, task.schedulingState)
+}
+
+func TestUpdateAllocation_NewTask_ReservesDRADevice(t *testing.T) {
+	context := newDRAContextForTest(t, nil, "claim-1", "claim-2")
+	callback := NewAsyncRMCallback(context, t.Context())
+	node := nodeForTest(Host1, "10G", "10")
+	node.Status.Allocatable[v1.ResourcePods] = resource.MustParse("10")
+	context.schedulerCache.UpdateNode(node)
+	for i, uid := range []string{uid1, uid2} {
+		pod := newDRATestPod(fmt.Sprintf("dra-pod-%d", i+1), uid)
+		pod.Namespace = "default"
+		pod.Annotations = map[string]string{constants.AnnotationApplicationID: appID1}
+		pod.Spec.SchedulerName = yunikorn
+		pod.Spec.ResourceClaims[0].ResourceClaimName = new(fmt.Sprintf("claim-%d", i+1))
+		context.AddPod(pod)
+		context.getTask(appID1, uid).sm.SetState(TaskStates().Scheduling)
+	}
+	err := utils.WaitForCondition(func() bool {
+		return context.resourceSliceTracker.HasSynced() && context.PreFilter(uid1, true).Success &&
+			context.PreFilter(uid2, true).Success
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "slices not synced or PreFilter failed")
+	assert.NilError(t, context.IsPodFitNode(uid1, Host1, true), "the device should be free for the first pod")
+
+	err = callback.UpdateAllocation(&si.AllocationResponse{
+		New: []*si.Allocation{{ApplicationID: appID1, AllocationKey: uid1, NodeID: Host1}},
+	})
+	assert.NilError(t, err, "error updating allocation")
+	resp := context.PreFilter(uid2, true)
+	assert.Assert(t, resp.Success, "PreFilter failed for the second pod: %s", resp.ErrorMessage)
+	assert.ErrorContains(t, context.IsPodFitNode(uid2, Host1, true), "cannot allocate all claims",
+		"the device should be reserved for the first pod")
+
+	// the first pod is deleted before its bind: the cache drops its cycle state, and leaving Scheduling undoes the Reserve
+	task := context.getTask(appID1, uid1)
+	context.schedulerCache.RemovePod(task.GetTaskPod())
+	assert.NilError(t, task.handle(NewSimpleTaskEvent(appID1, uid1, CompleteTask)), "failed to complete the first task")
+	err = utils.WaitForCondition(func() bool {
+		return context.PreFilter(uid2, true).Success && context.IsPodFitNode(uid2, Host1, true) == nil
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "the device should be free again for the second pod")
+}
+
+// newDRAReserveTest returns a task in the given state whose pod has a DRA claim and a cycle state in the cache.
+// The context of the task has a mocked predicate manager.
+func newDRAReserveTest(t *testing.T, failReserve bool, state string) (*Task, *mockPredicateManager, *client.MockedAPIProvider) {
+	t.Helper()
+	apis := client.NewMockedAPIProvider(false)
+	cache := external.NewSchedulerCache(apis.GetAPIs())
+	cache.UpdateNode(nodeForTest(fakeNodeName, "10G", "10"))
+	pod := newDRATestPod("dra-reserve-pod", taskUID1)
+	cache.UpdatePod(pod)
+	cache.StoreCycleState(pod, framework.NewCycleState())
+	pm := NewMockPredicateManager(false, false, false, failReserve, false)
+	context, apiProvider := initContextWithMockedPredicateManager(apis, pm, cache)
+	context.Stop()
+	app := NewApplication(appID1, queueNameA, testUser, testGroups, map[string]string{}, apiProvider.GetAPIs().SchedulerAPI)
+	context.applications[appID1] = app
+	task := NewTask(taskUID1, app, context, pod)
+	app.addTask(task)
+	task.sm.SetState(state)
+	return task, pm, apiProvider
+}
+
+// allocateTaskEvents starts the dispatcher with a handler that counts TaskAllocated events. The returned
+// function waits until the events dispatched before it are handled and returns the count.
+func allocateTaskEvents(t *testing.T) func() int32 {
+	t.Helper()
+	var allocated atomic.Int32
+	var counting atomic.Bool
+	started, marker := make(chan struct{}), make(chan struct{})
+	dispatcher.RegisterEventHandler("testTaskHandler", dispatcher.EventTypeTask, func(obj any) {
+		if event, ok := obj.(events.TaskEvent); ok {
+			switch {
+			case event.GetTaskID() == "start":
+				counting.Store(true)
+				close(started)
+			case event.GetTaskID() == "marker":
+				close(marker)
+			case counting.Load() && event.GetEvent() == TaskAllocated.String():
+				allocated.Add(1)
+			}
+		}
+	})
+	dispatcher.Start()
+	t.Cleanup(func() {
+		dispatcher.Stop()
+		dispatcher.UnregisterAllEventHandlers()
+	})
+	// events that an earlier test left in the queue are handled before the start event, so they are not counted
+	dispatcher.Dispatch(NewSimpleTaskEvent(appID1, "start", CompleteTask))
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the dispatcher did not handle the start event")
+	}
+	return func() int32 {
+		// one goroutine handles the events in order, so the marker comes after the earlier events
+		dispatcher.Dispatch(NewSimpleTaskEvent(appID1, "marker", CompleteTask))
+		select {
+		case <-marker:
+		case <-time.After(time.Second):
+			t.Fatal("the dispatcher did not handle the marker event")
+		}
+		return allocated.Load()
+	}
+}
+
+// taskWriteLocked reports whether the task write lock is held. The probe runs on its own goroutine, as go-deadlock
+// reports recursive locking. A failed probe makes go-deadlock forget the holder, so a later recursive lock hangs.
+func taskWriteLocked(task *Task) bool {
+	readable := make(chan bool)
+	go func() {
+		ok := task.lock.TryRLock()
+		if ok {
+			task.lock.RUnlock()
+		}
+		readable <- ok
+	}()
+	return !<-readable
+}
+
+// readAllocationKey reads the allocation key of the task until the returned function is called or the test
+// ends, so that the race detector reports a write to it without the task lock.
+func readAllocationKey(t *testing.T, task *Task) func() {
+	readCtx, cancel := ctx.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for readCtx.Err() == nil {
+			_ = task.GetAllocationKey()
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
+	states := TaskStates()
+	tests := map[string]struct {
+		failReserve       bool
+		noCycleState      bool
+		completeInReserve bool
+		shutdown          bool
+		state             string
+		reserveCalls      int32
+		unreserveCalls    int32
+		rollback          bool
+		reservationKept   bool
+		allocateEvents    int32
+		finalState        string
+	}{
+		"reserve succeeds": {state: states.Scheduling, reserveCalls: 1, reservationKept: true, allocateEvents: 1, finalState: states.Scheduling},
+		"reserve fails":    {failReserve: true, state: states.Scheduling, reserveCalls: 1, unreserveCalls: 1, rollback: true, finalState: states.Scheduling},
+		"task completes before the rollback": {failReserve: true, completeInReserve: true, state: states.Scheduling, reserveCalls: 1,
+			unreserveCalls: 1, rollback: true, finalState: states.Completed},
+		"no cycle state":       {noCycleState: true, state: states.Scheduling, rollback: true, finalState: states.Scheduling},
+		"task left Scheduling": {state: states.Completed, allocateEvents: 1, finalState: states.Completed},
+		"shutdown":             {shutdown: true, state: states.Scheduling, finalState: states.Scheduling},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			task, pm, apiProvider := newDRAReserveTest(t, tc.failReserve, tc.state)
+			allocateEvents := allocateTaskEvents(t)
+			cache, pod := task.context.schedulerCache, task.GetTaskPod()
+			cycleState := cache.GetCycleState(pod)
+			if tc.noCycleState {
+				cache.DeleteCycleState(pod)
+			}
+			stopCtx := t.Context()
+			if tc.shutdown {
+				// the retries check the context first, so AssumePod is never tried
+				canceled, cancel := ctx.WithCancel(t.Context())
+				cancel()
+				stopCtx = canceled
+			}
+
+			var reserved, unreserved, unlocked, wrongArgs, unreserveLocked, rolledBackFirst atomic.Int32
+			var rollback, badRollback atomic.Bool
+			pm.reserveFn = func(p *v1.Pod, cs *framework.CycleState, nodeName string) {
+				reserved.Add(1)
+				if p.UID != pod.UID || cs != cycleState || nodeName != fakeNodeName {
+					wrongArgs.Add(1)
+				}
+				if !taskWriteLocked(task) {
+					unlocked.Add(1)
+				}
+				if tc.completeInReserve {
+					// as if the pod was deleted and CompleteTask ran before the rollback
+					task.sm.SetState(states.Completed)
+				}
+			}
+			pm.unreserveFn = func(p *v1.Pod, cs *framework.CycleState, nodeName string) {
+				if p.UID != pod.UID || cs != cycleState || nodeName != fakeNodeName {
+					wrongArgs.Add(1)
+				}
+				if !taskLockFree(task) {
+					unreserveLocked.Add(1)
+				}
+				if rollback.Load() {
+					rolledBackFirst.Add(1)
+				}
+				// slow like an API call and counted when done, so an Unreserve still running after UpdateAllocation is caught
+				time.Sleep(20 * time.Millisecond)
+				unreserved.Add(1)
+			}
+			apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+				if request.Releases != nil {
+					for _, rel := range request.Releases.AllocationsToRelease {
+						if rel.TerminationType == si.TerminationType_SCHEDULING_FAILED_ON_RM {
+							rollback.Store(true)
+							if rel.ApplicationID != appID1 || rel.AllocationKey != taskUID1 || rel.PartitionName != constants.DefaultPartition ||
+								cache.GetCycleState(pod) != nil {
+								badRollback.Store(true)
+							}
+						}
+					}
+				}
+				return nil
+			})
+
+			stopReading := readAllocationKey(t, task)
+			err := NewAsyncRMCallback(task.context, stopCtx).UpdateAllocation(&si.AllocationResponse{
+				New: []*si.Allocation{{ApplicationID: appID1, AllocationKey: taskUID1, NodeID: fakeNodeName}},
+			})
+			// Unreserve and the rollback must be done when UpdateAllocation returns
+			unreserveCalls, rolledBack := unreserved.Load(), rollback.Load()
+			stopReading()
+			assert.NilError(t, err, "error updating allocation")
+			assert.Equal(t, tc.reserveCalls, reserved.Load(), "unexpected number of Reserve calls")
+			assert.Equal(t, int32(0), unlocked.Load(), "Reserve should run with the task lock held")
+			assert.Equal(t, tc.unreserveCalls, unreserveCalls, "unexpected number of Unreserve calls")
+			assert.Equal(t, int32(0), unreserveLocked.Load(), "Unreserve should run without the task lock")
+			assert.Equal(t, int32(0), rolledBackFirst.Load(), "Unreserve should run before the rollback")
+			assert.Equal(t, int32(0), wrongArgs.Load(), "the plugin should get the pod, cycle state and node of the allocation")
+			assert.Equal(t, tc.rollback, rolledBack, "unexpected rollback")
+			assert.Assert(t, !badRollback.Load(), "the rollback should release this allocation after its cycle state is deleted")
+			assert.Equal(t, tc.rollback, cache.GetCycleState(pod) == nil, "the cycle state should be deleted only on rollback")
+			kept := getDRAReservation(task)
+			assert.Equal(t, tc.reservationKept, kept != nil, "unexpected reservation on the task")
+			if kept != nil {
+				assert.Assert(t, kept.cycleState == cycleState && kept.nodeName == fakeNodeName, "the reservation should keep the cycle state and node of the Reserve")
+			}
+			assert.Equal(t, tc.rollback, task.GetAllocationKey() == "", "the allocation key should be cleared only on rollback")
+			assert.Equal(t, tc.allocateEvents, allocateEvents(), "unexpected number of TaskAllocated events")
+			assert.Equal(t, tc.finalState, task.GetTaskState(), "unexpected task state")
+		})
+	}
 }
 
 func TestUpdateAllocation_AllocationRejected(t *testing.T) {

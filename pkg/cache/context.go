@@ -902,7 +902,7 @@ func (ctx *Context) doPluginRequisiteChecks(name, node string) (*v1.Pod, *framew
 	return pod, targetNode, cycleState, nil
 }
 
-// reserve Binding Cycle - reserve the node for binding process
+// reserve Scheduling Cycle - reserve the node for binding process
 // Unreserve needs the cycle state passed to the plugins, so it is returned even on failure; nil if they did not run.
 // Lock free call: the plugins do not read the cache.
 // Reserve when used via the plugin will change the passed in pod. Although the context and cache are not
@@ -951,7 +951,7 @@ func (ctx *Context) preBind(name, node string) bool {
 	return true
 }
 
-// unreserve Binding Cycle - unreserve the node to clear out the binding work
+// unreserve Scheduling or Binding Cycle - unreserve the node to clear out the binding work
 // Lock free call: the plugins do not read the cache.
 func (ctx *Context) unreserve(pod *v1.Pod, cycleState *framework.CycleState, node string) {
 	ctx.predManager.Unreserve(pod, cycleState, node)
