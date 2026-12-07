@@ -565,6 +565,13 @@ func (ctx *Context) PreemptForeignPod(stopCtx context.Context, allocationKey, me
 			zap.String("allocationKey", allocationKey))
 		return
 	}
+	if ctx.isYuniKornPod(pod) {
+		log.Log(log.ShimContext).Warn("refusing to preempt YuniKorn control-plane pod",
+			zap.String("namespace", pod.Namespace),
+			zap.String("podName", pod.Name),
+			zap.String("allocationKey", allocationKey))
+		return
+	}
 
 	podCopy := pod.DeepCopy()
 	eventMsg := "Pod preempted by YuniKorn scheduler"
@@ -1258,9 +1265,21 @@ func (ctx *Context) addApplication(request *AddApplicationRequest) *Application 
 	return app
 }
 
-// IsPodPreemptSelfAllowed returns whether the pod may be preempted: the pod annotation takes precedence,
-// otherwise the setting of its PriorityClass is used.
+func (ctx *Context) isYuniKornPod(pod *v1.Pod) bool {
+	return pod != nil &&
+		pod.Namespace == ctx.namespace &&
+		utils.GetPodLabelValue(pod, constants.LabelApp) == constants.YunikornPod
+}
+
+// IsPodPreemptSelfAllowed returns whether the pod may be preempted: YuniKorn control-plane pods are
+// never preemptable; otherwise the pod annotation takes precedence over its PriorityClass.
 func (ctx *Context) IsPodPreemptSelfAllowed(pod *v1.Pod) bool {
+	if pod == nil {
+		return true
+	}
+	if ctx.isYuniKornPod(pod) {
+		return false
+	}
 	switch utils.GetPodAnnotationValue(pod, constants.AnnotationAllowPreemption) {
 	case constants.True:
 		return true

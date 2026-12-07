@@ -904,25 +904,38 @@ func TestIsPodPreemptSelfAllowed(t *testing.T) {
 	})
 	tests := []struct {
 		name          string
+		namespace     string
+		labels        map[string]string
 		annotation    string
 		priorityClass string
 		expected      bool
 	}{
-		{"no annotation, no priority class", "", "", true},
-		{"no annotation, unknown priority class", "", "unknown", true},
-		{"no annotation, priority class opted out", "", "no-preempt", false},
-		{"annotation true overrides priority class", constants.True, "no-preempt", true},
-		{"annotation false", constants.False, "", false},
+		{"no annotation, no priority class", "", nil, "", "", true},
+		{"no annotation, unknown priority class", "", nil, "", "unknown", true},
+		{"no annotation, priority class opted out", "", nil, "", "no-preempt", false},
+		{"annotation true overrides priority class", "", nil, constants.True, "no-preempt", true},
+		{"annotation false", "", nil, constants.False, "", false},
+		{"yunikorn pod in scheduler namespace", context.namespace, map[string]string{constants.LabelApp: constants.YunikornPod}, "", "", false},
+		{"yunikorn pod ignores allow-preemption true", context.namespace, map[string]string{constants.LabelApp: constants.YunikornPod}, constants.True, "", false},
+		{"non-yunikorn pod in scheduler namespace", context.namespace, map[string]string{constants.LabelApp: "workload"}, "", "", true},
+		{"yunikorn app label in other namespace", "other-ns", map[string]string{constants.LabelApp: constants.YunikornPod}, "", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pod := &v1.Pod{Spec: v1.PodSpec{PriorityClassName: tt.priorityClass}}
+			pod := &v1.Pod{
+				ObjectMeta: apis.ObjectMeta{
+					Namespace: tt.namespace,
+					Labels:    tt.labels,
+				},
+				Spec: v1.PodSpec{PriorityClassName: tt.priorityClass},
+			}
 			if tt.annotation != "" {
 				pod.Annotations = map[string]string{constants.AnnotationAllowPreemption: tt.annotation}
 			}
 			assert.Equal(t, tt.expected, context.IsPodPreemptSelfAllowed(pod))
 		})
 	}
+	assert.Equal(t, true, context.IsPodPreemptSelfAllowed(nil))
 }
 
 func TestUpdateForeignPodPreemptionPolicyFromAnnotation(t *testing.T) {
@@ -943,6 +956,20 @@ func TestUpdateForeignPodPreemptionPolicyFromAnnotation(t *testing.T) {
 	policy := allocRequest.Allocations[0].PreemptionPolicy
 	assert.Assert(t, policy != nil, "foreign allocation must carry a preemption policy")
 	assert.Assert(t, !policy.AllowPreemptSelf, "opted-out foreign pod must not be preemptable")
+
+	// YuniKorn control-plane pod must still be tracked as a foreign allocation, but marked non-preemptable
+	allocRequest = nil
+	ykPod := foreignPod("yunikorn-scheduler", "1G", "500m")
+	ykPod.Namespace = context.namespace
+	ykPod.Labels = map[string]string{constants.LabelApp: constants.YunikornPod}
+	ykPod.Status.Phase = v1.PodRunning
+	ykPod.Spec.NodeName = Host1
+	context.AddPod(ykPod)
+	assert.Assert(t, allocRequest != nil, "expected allocation request for YuniKorn control-plane pod")
+	assert.Equal(t, 1, len(allocRequest.Allocations))
+	ykPolicy := allocRequest.Allocations[0].PreemptionPolicy
+	assert.Assert(t, ykPolicy != nil, "YuniKorn foreign allocation must carry a preemption policy")
+	assert.Assert(t, !ykPolicy.AllowPreemptSelf, "YuniKorn control-plane pod must not be preemptable")
 }
 
 func TestDeleteForeignPod(t *testing.T) {
@@ -1131,6 +1158,33 @@ func TestPreemptForeignPod_RetryAndTerminalErrors(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		assert.Equal(t, int32(0), attempts.Load())
 	})
+}
+
+func TestPreemptForeignPod_RefusesYuniKornPod(t *testing.T) {
+	context, apiProvider := initContextAndAPIProviderForTest()
+	recorder := k8sEvents.NewFakeRecorder(16)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+
+	ykPod := foreignPod("yunikorn-scheduler", "1G", "500m")
+	ykPod.UID = podForeignUID
+	ykPod.Namespace = context.namespace
+	ykPod.Labels = map[string]string{constants.LabelApp: constants.YunikornPod}
+	ykPod.Status.Phase = v1.PodRunning
+	ykPod.Spec.NodeName = Host1
+	context.AddPod(ykPod)
+
+	var attempts atomic.Int32
+	apiProvider.MockDeleteFn(func(_ *v1.Pod) error {
+		attempts.Add(1)
+		return nil
+	})
+
+	context.PreemptForeignPod(t.Context(), podForeignUID, "should not preempt self")
+	time.Sleep(20 * time.Millisecond)
+	assert.Equal(t, int32(0), attempts.Load(), "YuniKorn control-plane pod must not be deleted")
+	assert.Equal(t, 0, len(recorder.Events), "Preempted event must not be emitted for YuniKorn pod")
+	assert.Assert(t, context.schedulerCache.GetPod(podForeignUID) != nil)
 }
 
 func TestUpdateForeignPod_TerminatingSkipsResourceUpdate(t *testing.T) {

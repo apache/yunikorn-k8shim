@@ -606,10 +606,14 @@ partitions:
 		return nil
 	})
 
+	ykControlPlane := newForeignTestPod("yunikorn-scheduler", "node-1", 2, 2000, 0, "")
+	ykControlPlane.Labels = map[string]string{constants.LabelApp: constants.YunikornPod}
 	optedOutForeign := newForeignTestPod("foreign-opted-out", "node-1", 6, 6000, 10, constants.False)
 	preemptableForeign := newForeignTestPod("foreign-preemptable", "node-1", 6, 6000, 10, "")
+	cluster.AddPod(ykControlPlane)
 	cluster.AddPod(optedOutForeign)
 	cluster.AddPod(preemptableForeign)
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "yunikorn-scheduler", "node-1", true))
 	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-opted-out", "node-1", true))
 	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-preemptable", "node-1", true))
 
@@ -667,6 +671,7 @@ partitions:
 	assert.Equal(t, "foreign-preemptable", deletedPod.Load().Name)
 	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-preemptable", "node-1", false))
 	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-opted-out", "node-1", true))
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "yunikorn-scheduler", "node-1", true))
 }
 
 func TestSchedulingGates(t *testing.T) {

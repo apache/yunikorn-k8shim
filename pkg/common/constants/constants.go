@@ -66,6 +66,7 @@ const SparkLabelAppID = "spark-app-selector"
 const ConfigMapName = "yunikorn-configs"
 const DefaultConfigMapName = "yunikorn-defaults"
 const SchedulerName = "yunikorn"
+const YunikornPod = "yunikorn"
 
 // OwnerReferences
 const DaemonSetType = "DaemonSet"
