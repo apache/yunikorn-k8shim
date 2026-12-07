@@ -72,7 +72,7 @@ var (
 	ErrorNodeNotFound       = errors.New("predicates were not run because node was not found in cache")
 	ErrorCycleStateNotFound = errors.New("predicates were not run because pod's cycle state was not found in cache")
 
-	foreignPodDeleteBackoff = wait.Backoff{
+	defaultForeignPodDeleteBackoff = wait.Backoff{
 		Steps:    5,
 		Duration: 100 * time.Millisecond,
 		Factor:   2.0,
@@ -82,16 +82,17 @@ var (
 
 // context maintains scheduling state, like apps and apps' tasks.
 type Context struct {
-	applications         map[string]*Application        // apps
-	schedulerCache       *schedulercache.SchedulerCache // external cache
-	apiProvider          client.APIProvider             // apis to interact with api-server, scheduler-core, etc
-	predManager          predicates.PredicateManager    // K8s predicates
-	namespace            string                         // yunikorn namespace
-	configMaps           []*v1.ConfigMap                // cached yunikorn configmaps
-	lock                 *locking.RWMutex               // lock - used not only for context data but also to ensure that multiple event types are not executed concurrently
-	txnID                atomic.Uint64                  // transaction ID counter
-	klogger              klog.Logger
-	resourceSliceTracker *tracker.Tracker
+	applications            map[string]*Application        // apps
+	schedulerCache          *schedulercache.SchedulerCache // external cache
+	apiProvider             client.APIProvider             // apis to interact with api-server, scheduler-core, etc
+	predManager             predicates.PredicateManager    // K8s predicates
+	namespace               string                         // yunikorn namespace
+	configMaps              []*v1.ConfigMap                // cached yunikorn configmaps
+	lock                    *locking.RWMutex               // lock - used not only for context data but also to ensure that multiple event types are not executed concurrently
+	txnID                   atomic.Uint64                  // transaction ID counter
+	klogger                 klog.Logger
+	resourceSliceTracker    *tracker.Tracker
+	foreignPodDeleteBackoff wait.Backoff
 }
 
 // NewContext create a new context for the scheduler using a default (empty) configuration
@@ -108,12 +109,13 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 	// nodecontroller needs the cache
 	// predictor need the cache, volumebinder and informers
 	ctx := &Context{
-		applications: make(map[string]*Application),
-		apiProvider:  apis,
-		namespace:    schedulerconf.GetSchedulerConf().Namespace,
-		configMaps:   bootstrapConfigMaps,
-		lock:         &locking.RWMutex{},
-		klogger:      klog.NewKlogr(),
+		applications:            make(map[string]*Application),
+		apiProvider:             apis,
+		namespace:               schedulerconf.GetSchedulerConf().Namespace,
+		configMaps:              bootstrapConfigMaps,
+		lock:                    &locking.RWMutex{},
+		klogger:                 klog.NewKlogr(),
+		foreignPodDeleteBackoff: defaultForeignPodDeleteBackoff,
 	}
 
 	// create the cache
@@ -580,9 +582,10 @@ func (ctx *Context) PreemptForeignPod(stopCtx context.Context, allocationKey, me
 	}
 	events.GetRecorder().Eventf(podCopy.DeepCopy(), nil, v1.EventTypeNormal, "Preempted", "Preempted", "%s", eventMsg)
 
+	backoff := ctx.foreignPodDeleteBackoff
 	go func(targetPod *v1.Pod) {
 		var lastErr error
-		err := wait.ExponentialBackoffWithContext(stopCtx, foreignPodDeleteBackoff, func(reqCtx context.Context) (bool, error) {
+		err := wait.ExponentialBackoffWithContext(stopCtx, backoff, func(reqCtx context.Context) (bool, error) {
 			deleteErr := ctx.apiProvider.GetAPIs().KubeClient.Delete(reqCtx, targetPod)
 			if deleteErr == nil {
 				log.Log(log.ShimContext).Info("preempted foreign pod",

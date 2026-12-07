@@ -1061,19 +1061,16 @@ func TestPreemptForeignPod(t *testing.T) {
 }
 
 func TestPreemptForeignPod_RetryAndTerminalErrors(t *testing.T) {
-	origBackoff := foreignPodDeleteBackoff
-	foreignPodDeleteBackoff = wait.Backoff{
+	testBackoff := wait.Backoff{
 		Steps:    4,
 		Duration: 5 * time.Millisecond,
 		Factor:   1.5,
 		Cap:      50 * time.Millisecond,
 	}
-	t.Cleanup(func() {
-		foreignPodDeleteBackoff = origBackoff
-	})
 
 	t.Run("retries transient error until success", func(t *testing.T) {
 		context, apiProvider := initContextAndAPIProviderForTest()
+		context.foreignPodDeleteBackoff = testBackoff
 		pod := foreignPod(podForeignName, "1G", "500m")
 		pod.UID = podForeignUID
 		pod.Status.Phase = v1.PodRunning
@@ -1101,6 +1098,7 @@ func TestPreemptForeignPod_RetryAndTerminalErrors(t *testing.T) {
 			apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, podForeignName, nil),
 		} {
 			context, apiProvider := initContextAndAPIProviderForTest()
+			context.foreignPodDeleteBackoff = testBackoff
 			pod := foreignPod(podForeignName, "1G", "500m")
 			pod.UID = podForeignUID
 			pod.Status.Phase = v1.PodRunning
@@ -1128,6 +1126,7 @@ func TestPreemptForeignPod_RetryAndTerminalErrors(t *testing.T) {
 
 	t.Run("missing pod in cache is a safe no-op", func(t *testing.T) {
 		context, apiProvider := initContextAndAPIProviderForTest()
+		context.foreignPodDeleteBackoff = testBackoff
 		var attempts atomic.Int32
 		apiProvider.MockDeleteFn(func(_ *v1.Pod) error {
 			attempts.Add(1)
@@ -1140,6 +1139,7 @@ func TestPreemptForeignPod_RetryAndTerminalErrors(t *testing.T) {
 
 	t.Run("aborts retries when stopCtx is canceled", func(t *testing.T) {
 		context, apiProvider := initContextAndAPIProviderForTest()
+		context.foreignPodDeleteBackoff = testBackoff
 		pod := foreignPod(podForeignName, "1G", "500m")
 		pod.UID = podForeignUID
 		pod.Status.Phase = v1.PodRunning
