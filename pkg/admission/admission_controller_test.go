@@ -264,10 +264,10 @@ func TestUpdateLabels(t *testing.T) {
 
 func TestUpdateSchedulerName(t *testing.T) {
 	var patch []common.PatchOperation
-	patch = updateSchedulerName(patch)
+	patch = updateSchedulerName(metadata.PodSchedulerPath, patch)
 	assert.Equal(t, len(patch), 1)
 	assert.Equal(t, patch[0].Op, "add")
-	assert.Equal(t, patch[0].Path, "/spec/schedulerName")
+	assert.Equal(t, patch[0].Path, metadata.PodSchedulerPath)
 	if name, ok := patch[0].Value.(string); ok {
 		assert.Equal(t, name, constants.SchedulerName)
 	} else {
@@ -639,7 +639,7 @@ func TestMutateObject(t *testing.T) {
 	req.Object = runtime.RawExtension{Raw: deploymentJSON}
 	resp := ac.mutate(req)
 	assert.Check(t, resp.Allowed, "response not allowed for unknown object type")
-	assert.Equal(t, len(resp.Patch), 0, "non-empty patch for deployment")
+	assert.Equal(t, len(resp.Patch), 76, "incorrect patch for deployment")
 
 	// deployment - annotation is not set
 	delete(deployment.Spec.Template.Annotations, common.UserInfoAnnotation)
@@ -658,7 +658,7 @@ func TestMutateObject(t *testing.T) {
 	ac = prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
 	resp = ac.mutate(req)
 	assert.Check(t, resp.Allowed, "response not allowed for unknown object type")
-	assert.Equal(t, len(resp.Patch), 0, "non-empty patch for deployment")
+	assert.Equal(t, len(resp.Patch), 76, "incorrect patch for deployment")
 
 	// replicaset - no patch for system user
 	replicaSet := appsv1.ReplicaSet{
@@ -827,6 +827,41 @@ func TestMutateUser(t *testing.T) {
 	req.Object = runtime.RawExtension{Raw: podJSON}
 	resp = ac.mutate(req)
 	assert.Check(t, resp.Allowed, "response was not allowed")
+}
+
+func TestMutateWithSchedulerSet(t *testing.T) {
+	// turn off auth bypass to make every user info check fail
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", false, false)
+
+	// nil request
+	resp := ac.mutate(nil)
+	assert.Check(t, !resp.Allowed, "response allowed with nil request")
+
+	// app-1 user info specified with scheduler set, no auth bypass so check should fail
+	pod := v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace:   "disabled",
+		Labels:      map[string]string{constants.CanonicalLabelApplicationID: "app-1"},
+		Annotations: map[string]string{common.UserInfoAnnotation: validUserInfoAnnotation},
+	}, Spec: v1.PodSpec{SchedulerName: constants.SchedulerName}}
+	req := &admissionv1.AdmissionRequest{
+		UID:       "test-uid",
+		Namespace: "disabled",
+		Kind:      metav1.GroupVersionKind{Kind: metadata.Pod},
+		Operation: admissionv1.Create,
+	}
+	podJSON, err := json.Marshal(pod)
+	assert.NilError(t, err, "failed to marshal pod")
+	req.Object = runtime.RawExtension{Raw: podJSON}
+	// request must fail even if the namespace is bypassed as scheduler is set in spec
+	resp = ac.mutate(req)
+	assert.Check(t, !resp.Allowed, "response allowed for user info when scheduler set")
+	pod.Spec.SchedulerName = ""
+	podJSON, err = json.Marshal(pod)
+	assert.NilError(t, err, "failed to marshal pod")
+	req.Object = runtime.RawExtension{Raw: podJSON}
+	// request must fail even if the namespace is bypassed as scheduler is set in spec
+	resp = ac.mutate(req)
+	assert.Check(t, resp.Allowed, "response not allowed for user info when scheduler unset in bypassed NS")
 }
 
 func TestMutateAppID(t *testing.T) {
@@ -1050,6 +1085,41 @@ func TestMutateUpdateObjectUnknown(t *testing.T) {
 	assert.Check(t, resp.Allowed, "response allowed for non yunikorn namespace")
 }
 
+func TestWorkloadBypass(t *testing.T) {
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+
+	deployment := &appsv1.Deployment{
+		Spec: appsv1.DeploymentSpec{
+			Template: v1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{},
+				},
+			},
+		},
+	}
+	req := &admissionv1.AdmissionRequest{
+		UID:       "test-uid",
+		Namespace: "disabled",
+		Kind:      metav1.GroupVersionKind{Kind: metadata.Deployment},
+		UserInfo: authv1.UserInfo{
+			Username: "testExtUser",
+		},
+		Operation: admissionv1.Create,
+	}
+	deploymentJSON, err := json.Marshal(deployment)
+	assert.NilError(t, err, "failed to marshal deployment")
+	req.Object = runtime.RawExtension{Raw: deploymentJSON}
+	resp := ac.mutate(req)
+	assert.Check(t, resp.Allowed, "bypass not processed for deployment")
+	assert.Equal(t, len(resp.Patch), 0, "no patch for deployment in bypass")
+
+	req.OldObject = runtime.RawExtension{Raw: deploymentJSON}
+	req.Operation = admissionv1.Update
+	resp = ac.mutate(req)
+	assert.Check(t, resp.Allowed, "bypass not processed for deployment update")
+	assert.Equal(t, len(resp.Patch), 0, "no patch for deployment update in bypass")
+}
+
 func TestMutateUpdateObject(t *testing.T) {
 	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
 
@@ -1064,6 +1134,9 @@ func TestMutateUpdateObject(t *testing.T) {
 					Annotations: map[string]string{
 						common.UserInfoAnnotation: validUserInfoAnnotation,
 					},
+				},
+				Spec: v1.PodSpec{
+					SchedulerName: constants.SchedulerName,
 				},
 			},
 		},
@@ -1100,6 +1173,23 @@ func TestMutateUpdateObject(t *testing.T) {
 	req.OldObject = runtime.RawExtension{Raw: deploymentJSON}
 	resp = ac.mutate(req)
 	assert.Check(t, !resp.Allowed, "response allowed for deployment appID change")
+
+	// non yunikorn before change, yunikorn after
+	req.Object = runtime.RawExtension{Raw: deploymentJSON}
+	deployment = &appsv1.Deployment{
+		Spec: appsv1.DeploymentSpec{
+			Template: v1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{},
+				},
+			},
+		},
+	}
+	deploymentJSON, err = json.Marshal(deployment)
+	assert.NilError(t, err, "failed to marshal deployment")
+	req.OldObject = runtime.RawExtension{Raw: deploymentJSON}
+	resp = ac.mutate(req)
+	assert.Check(t, resp.Allowed, "response not allowed for scheduler change")
 
 	// update replicaset
 	req = &admissionv1.AdmissionRequest{
