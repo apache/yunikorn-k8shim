@@ -727,7 +727,7 @@ func (cache *SchedulerCache) GetSchedulerCacheDao() SchedulerCacheDao {
 			Name:      podCopy.Name,
 			UID:       podCopy.UID,
 		}
-		containers := make([]ContainerDao, 0)
+		containers := make([]ContainerDao, 0, len(podCopy.Spec.Containers))
 		for _, container := range podCopy.Spec.Containers {
 			containers = append(containers, ContainerDao{
 				Name:      container.Name,

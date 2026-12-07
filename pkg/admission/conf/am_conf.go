@@ -354,7 +354,7 @@ func (acc *AdmissionControllerConf) dumpConfigurationInternal() {
 }
 
 func regexpsString(regexes []*regexp.Regexp) []string {
-	result := make([]string, 0)
+	result := make([]string, 0, len(regexes))
 	for _, regex := range regexes {
 		result = append(result, regex.String())
 	}
