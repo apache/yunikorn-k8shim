@@ -462,6 +462,218 @@ func TestForeignPodTracking(t *testing.T) {
 	assert.NilError(t, err)
 }
 
+func newForeignTestPod(name, nodeName string, memGiga, cpuMilli int64, priority int32, allowPreemption string) *v1.Pod {
+	var annotations map[string]string
+	if allowPreemption != "" {
+		annotations = map[string]string{constants.AnnotationAllowPreemption: allowPreemption}
+	}
+	return &v1.Pod{
+		TypeMeta: apis.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: apis.ObjectMeta{
+			Name:        name,
+			Namespace:   "default",
+			UID:         types.UID(name),
+			Annotations: annotations,
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: v1.DefaultSchedulerName,
+			NodeName:      nodeName,
+			Priority:      &priority,
+			Containers: []v1.Container{
+				{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: *resource.NewScaledQuantity(memGiga, resource.Giga),
+							v1.ResourceCPU:    *resource.NewMilliQuantity(cpuMilli, resource.DecimalSI),
+						},
+					},
+				},
+			},
+		},
+		Status: v1.PodStatus{Phase: v1.PodRunning},
+	}
+}
+
+func TestForeignPodPreemption_RegularPreemption(t *testing.T) {
+	const preemptionConfig = `
+partitions:
+  - name: default
+    queues:
+      - name: root
+        submitacl: "*"
+        queues:
+          - name: guaranteed
+            properties:
+              preemption.delay: 100ms
+            resources:
+              guaranteed:
+                memory: 12G
+                vcore: 12000
+              max:
+                memory: 16G
+                vcore: 16000
+`
+	cluster := MockScheduler{}
+	cluster.init()
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+
+	assert.NilError(t, cluster.updateConfig(preemptionConfig, nil), "update config failed")
+	addNode(&cluster, "node-1") // 16G memory, 16000m CPU
+
+	var deletedForeignPod atomic.Pointer[v1.Pod]
+	cluster.apiProvider.MockDeleteFn(func(pod *v1.Pod) error {
+		deletedForeignPod.Store(pod)
+		go cluster.DeletePod(pod)
+		return nil
+	})
+
+	foreignPod := newForeignTestPod("foreign-victim-1", "node-1", 12, 12000, 10, "")
+	cluster.AddPod(foreignPod)
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-victim-1", "node-1", true))
+
+	highPrio := int32(100)
+	ykPod := &v1.Pod{
+		TypeMeta: apis.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: apis.ObjectMeta{
+			Name:      "yk-preemptor-1",
+			Namespace: "default",
+			UID:       types.UID("yk-preemptor-1"),
+			Labels: map[string]string{
+				constants.LabelApplicationID: "app-preemptor-1",
+				constants.LabelQueueName:     "root.guaranteed",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: constants.SchedulerName,
+			Priority:      &highPrio,
+			Containers: []v1.Container{
+				{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: *resource.NewScaledQuantity(8, resource.Giga),
+							v1.ResourceCPU:    *resource.NewMilliQuantity(8000, resource.DecimalSI),
+						},
+					},
+				},
+			},
+		},
+		Status: v1.PodStatus{Phase: v1.PodPending},
+	}
+	cluster.AddPod(ykPod)
+
+	err := utils.WaitForCondition(func() bool {
+		return deletedForeignPod.Load() != nil
+	}, 50*time.Millisecond, 10*time.Second)
+	assert.NilError(t, err, "foreign victim pod was not deleted by shim")
+	assert.Equal(t, "foreign-victim-1", deletedForeignPod.Load().Name)
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-victim-1", "node-1", false))
+
+	cluster.waitAndAssertApplicationState(t, "app-preemptor-1", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app-preemptor-1", "yk-preemptor-1", cache.TaskStates().Bound)
+}
+
+func TestForeignPodPreemption_RequiredNodePreemption(t *testing.T) {
+	const dsConfig = `
+partitions:
+  - name: default
+    queues:
+      - name: root
+        submitacl: "*"
+        queues:
+          - name: system
+            resources:
+              max:
+                memory: 20G
+                vcore: 20000
+`
+	cluster := MockScheduler{}
+	cluster.init()
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+
+	assert.NilError(t, cluster.updateConfig(dsConfig, nil), "update config failed")
+	addNode(&cluster, "node-1") // 16G memory, 16000m CPU
+
+	var deletedCount atomic.Int32
+	var deletedPod atomic.Pointer[v1.Pod]
+	cluster.apiProvider.MockDeleteFn(func(pod *v1.Pod) error {
+		deletedCount.Add(1)
+		deletedPod.Store(pod)
+		go cluster.DeletePod(pod)
+		return nil
+	})
+
+	ykControlPlane := newForeignTestPod("yunikorn-scheduler", "node-1", 2, 2000, 0, "")
+	ykControlPlane.Labels = map[string]string{constants.LabelApp: constants.YunikornPod}
+	optedOutForeign := newForeignTestPod("foreign-opted-out", "node-1", 6, 6000, 10, constants.False)
+	preemptableForeign := newForeignTestPod("foreign-preemptable", "node-1", 6, 6000, 10, "")
+	cluster.AddPod(ykControlPlane)
+	cluster.AddPod(optedOutForeign)
+	cluster.AddPod(preemptableForeign)
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "yunikorn-scheduler", "node-1", true))
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-opted-out", "node-1", true))
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-preemptable", "node-1", true))
+
+	highPrio := int32(1000)
+	dsPod := &v1.Pod{
+		TypeMeta: apis.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: apis.ObjectMeta{
+			Name:      "yk-daemonset-1",
+			Namespace: "default",
+			UID:       types.UID("yk-daemonset-1"),
+			Labels: map[string]string{
+				constants.LabelApplicationID: "app-ds-1",
+				constants.LabelQueueName:     "root.system",
+			},
+			OwnerReferences: []apis.OwnerReference{
+				{APIVersion: "apps/v1", Kind: constants.DaemonSetType, Name: "ds-test", UID: "ds-uid-1"},
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: constants.SchedulerName,
+			Priority:      &highPrio,
+			Affinity: &v1.Affinity{
+				NodeAffinity: &v1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{
+						NodeSelectorTerms: []v1.NodeSelectorTerm{
+							{
+								MatchFields: []v1.NodeSelectorRequirement{
+									{Key: "metadata.name", Operator: v1.NodeSelectorOpIn, Values: []string{"node-1"}},
+								},
+							},
+						},
+					},
+				},
+			},
+			Containers: []v1.Container{
+				{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: *resource.NewScaledQuantity(6, resource.Giga),
+							v1.ResourceCPU:    *resource.NewMilliQuantity(6000, resource.DecimalSI),
+						},
+					},
+				},
+			},
+		},
+		Status: v1.PodStatus{Phase: v1.PodPending},
+	}
+	cluster.AddPod(dsPod)
+
+	cluster.waitAndAssertApplicationState(t, "app-ds-1", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app-ds-1", "yk-daemonset-1", cache.TaskStates().Bound)
+	assert.Equal(t, int32(1), deletedCount.Load(), "only one foreign pod should be deleted")
+	assert.Assert(t, deletedPod.Load() != nil)
+	assert.Equal(t, "foreign-preemptable", deletedPod.Load().Name)
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-preemptable", "node-1", false))
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-opted-out", "node-1", true))
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "yunikorn-scheduler", "node-1", true))
+}
+
 func TestSchedulingGates(t *testing.T) {
 	cluster := MockScheduler{}
 	cluster.init()
