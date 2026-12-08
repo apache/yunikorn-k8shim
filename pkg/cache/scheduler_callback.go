@@ -143,10 +143,17 @@ func (callback *AsyncRMCallback) UpdateAllocation(response *si.AllocationRespons
 		log.Log(log.ShimRMCallback).Debug("callback: response to released allocations",
 			zap.String("AllocationKey", release.AllocationKey))
 
+		if release.ApplicationID == "" {
+			if release.TerminationType == si.TerminationType_PREEMPTED_BY_SCHEDULER {
+				callback.context.PreemptForeignPod(callback.stopCtx, release.AllocationKey, release.Message)
+			}
+			continue
+		}
+
 		// update cache
 		callback.context.ForgetPod(release.GetAllocationKey())
 
-		// TerminationType 0 mean STOPPED_BY_RM
+		// skip RM-initiated stops (TerminationType_STOPPED_BY_RM)
 		if release.TerminationType != si.TerminationType_STOPPED_BY_RM {
 			// send release app allocation to application states machine
 			ev := NewReleaseAppAllocationEvent(release.ApplicationID, release.TerminationType, release.AllocationKey)
