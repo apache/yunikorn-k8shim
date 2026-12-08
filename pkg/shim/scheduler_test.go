@@ -499,6 +499,7 @@ func TestAllocationRestoredOnNodeRegistration(t *testing.T) {
 		name      string
 		completed bool
 	}{
+		{"Completing", false},
 		{"Completed", true},
 	}
 
