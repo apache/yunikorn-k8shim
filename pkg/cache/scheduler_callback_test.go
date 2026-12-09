@@ -597,6 +597,111 @@ func TestUpdateAllocation_AllocationReleased_StoppedByRM(t *testing.T) {
 	assert.Error(t, err, "timeout waiting for condition") // pod is not expected to be deleted
 }
 
+func TestUpdateAllocation_ForeignAllocationReleased_Preempted(t *testing.T) {
+	callback, context := initCallbackTest(t, false, false)
+	defer dispatcher.UnregisterAllEventHandlers()
+	defer dispatcher.Stop()
+
+	recorder := k8sEvents.NewFakeRecorder(1024)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+
+	const foreignUID = "foreign-pod-uid-001"
+	fPod := &v1.Pod{
+		TypeMeta: apis.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: apis.ObjectMeta{
+			Name:      "foreign-pod-001",
+			Namespace: "default",
+			UID:       foreignUID,
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: v1.DefaultSchedulerName,
+			NodeName:      fakeNodeName,
+		},
+		Status: v1.PodStatus{Phase: v1.PodRunning},
+	}
+	context.AddPod(fPod)
+	assert.Assert(t, context.schedulerCache.GetPod(foreignUID) != nil)
+
+	var deletedPod atomic.Pointer[v1.Pod]
+	context.apiProvider.(*client.MockedAPIProvider).MockDeleteFn(func(pod *v1.Pod) error { //nolint:errcheck
+		deletedPod.Store(pod)
+		return nil
+	})
+
+	err := callback.UpdateAllocation(&si.AllocationResponse{
+		Released: []*si.AllocationRelease{
+			{
+				ApplicationID:   "",
+				AllocationKey:   foreignUID,
+				TerminationType: si.TerminationType_PREEMPTED_BY_SCHEDULER,
+				Message:         "preempting foreign allocation",
+			},
+		},
+	})
+	assert.NilError(t, err)
+	err = utils.WaitForCondition(func() bool {
+		p := deletedPod.Load()
+		return p != nil && p.Name == "foreign-pod-001"
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "expected foreign pod to be deleted on PREEMPTED_BY_SCHEDULER")
+	assert.Assert(t, context.schedulerCache.GetPod(foreignUID) != nil, "foreign pod must stay in schedulerCache until informer confirms deletion")
+
+	err = utils.WaitForCondition(func() bool {
+		return len(recorder.Events) == 1
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "expected Preempted K8s event")
+	ev := <-recorder.Events
+	assert.Assert(t, strings.Contains(ev, "Preempted"), "expected Preempted event, got: %s", ev)
+}
+
+func TestUpdateAllocation_ForeignAllocationReleased_NonPreemptedIgnored(t *testing.T) {
+	callback, context := initCallbackTest(t, false, false)
+	defer dispatcher.UnregisterAllEventHandlers()
+	defer dispatcher.Stop()
+
+	const foreignUID = "foreign-pod-uid-002"
+	fPod := &v1.Pod{
+		TypeMeta: apis.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: apis.ObjectMeta{
+			Name:      "foreign-pod-002",
+			Namespace: "default",
+			UID:       foreignUID,
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: v1.DefaultSchedulerName,
+			NodeName:      fakeNodeName,
+		},
+		Status: v1.PodStatus{Phase: v1.PodRunning},
+	}
+	context.AddPod(fPod)
+
+	var deleteCalled atomic.Bool
+	context.apiProvider.(*client.MockedAPIProvider).MockDeleteFn(func(_ *v1.Pod) error { //nolint:errcheck
+		deleteCalled.Store(true)
+		return nil
+	})
+
+	err := callback.UpdateAllocation(&si.AllocationResponse{
+		Released: []*si.AllocationRelease{
+			{
+				ApplicationID:   "",
+				AllocationKey:   foreignUID,
+				TerminationType: si.TerminationType_STOPPED_BY_RM,
+			},
+			{
+				ApplicationID:   "",
+				AllocationKey:   foreignUID,
+				TerminationType: si.TerminationType_UNKNOWN_TERMINATION_TYPE,
+			},
+		},
+	})
+	assert.NilError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	assert.Assert(t, !deleteCalled.Load(), "non-preempted foreign release must not delete the pod")
+	assert.Assert(t, context.schedulerCache.GetPod(foreignUID) != nil)
+}
+
 func TestUpdateApplication_Accepted(t *testing.T) {
 	callback, context := initCallbackTest(t, false, false)
 	defer dispatcher.UnregisterAllEventHandlers()

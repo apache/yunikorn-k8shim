@@ -29,12 +29,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
@@ -68,20 +71,28 @@ var (
 	ErrorPodNotFound        = errors.New("predicates were not run because pod was not found in cache")
 	ErrorNodeNotFound       = errors.New("predicates were not run because node was not found in cache")
 	ErrorCycleStateNotFound = errors.New("predicates were not run because pod's cycle state was not found in cache")
+
+	defaultForeignPodDeleteBackoff = wait.Backoff{
+		Steps:    5,
+		Duration: 100 * time.Millisecond,
+		Factor:   2.0,
+		Cap:      5 * time.Second,
+	}
 )
 
 // context maintains scheduling state, like apps and apps' tasks.
 type Context struct {
-	applications         map[string]*Application        // apps
-	schedulerCache       *schedulercache.SchedulerCache // external cache
-	apiProvider          client.APIProvider             // apis to interact with api-server, scheduler-core, etc
-	predManager          predicates.PredicateManager    // K8s predicates
-	namespace            string                         // yunikorn namespace
-	configMaps           []*v1.ConfigMap                // cached yunikorn configmaps
-	lock                 *locking.RWMutex               // lock - used not only for context data but also to ensure that multiple event types are not executed concurrently
-	txnID                atomic.Uint64                  // transaction ID counter
-	klogger              klog.Logger
-	resourceSliceTracker *tracker.Tracker
+	applications            map[string]*Application        // apps
+	schedulerCache          *schedulercache.SchedulerCache // external cache
+	apiProvider             client.APIProvider             // apis to interact with api-server, scheduler-core, etc
+	predManager             predicates.PredicateManager    // K8s predicates
+	namespace               string                         // yunikorn namespace
+	configMaps              []*v1.ConfigMap                // cached yunikorn configmaps
+	lock                    *locking.RWMutex               // lock - used not only for context data but also to ensure that multiple event types are not executed concurrently
+	txnID                   atomic.Uint64                  // transaction ID counter
+	klogger                 klog.Logger
+	resourceSliceTracker    *tracker.Tracker
+	foreignPodDeleteBackoff wait.Backoff
 }
 
 // NewContext create a new context for the scheduler using a default (empty) configuration
@@ -98,12 +109,13 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 	// nodecontroller needs the cache
 	// predictor need the cache, volumebinder and informers
 	ctx := &Context{
-		applications: make(map[string]*Application),
-		apiProvider:  apis,
-		namespace:    schedulerconf.GetSchedulerConf().Namespace,
-		configMaps:   bootstrapConfigMaps,
-		lock:         &locking.RWMutex{},
-		klogger:      klog.NewKlogr(),
+		applications:            make(map[string]*Application),
+		apiProvider:             apis,
+		namespace:               schedulerconf.GetSchedulerConf().Namespace,
+		configMaps:              bootstrapConfigMaps,
+		lock:                    &locking.RWMutex{},
+		klogger:                 klog.NewKlogr(),
+		foreignPodDeleteBackoff: defaultForeignPodDeleteBackoff,
 	}
 
 	// create the cache
@@ -467,7 +479,7 @@ func (ctx *Context) updateForeignPod(oldPod, pod *v1.Pod) {
 				zap.String("podName", pod.Name),
 				zap.String("podStatusBefore", podStatusBefore),
 				zap.String("podStatusCurrent", string(pod.Status.Phase)))
-			if oldPod == nil || !common.Equals(common.GetPodResource(oldPod), common.GetPodResource(pod)) {
+			if oldPod == nil || (pod.DeletionTimestamp == nil && !common.Equals(common.GetPodResource(oldPod), common.GetPodResource(pod))) {
 				allocReq := common.CreateAllocationForForeignPod(pod, ctx.IsPodPreemptSelfAllowed(pod))
 				if err := ctx.apiProvider.GetAPIs().SchedulerAPI.UpdateAllocation(allocReq); err != nil {
 					log.Log(log.ShimContext).Error("failed to add foreign allocation to the core",
@@ -561,6 +573,77 @@ func (ctx *Context) deleteForeignPod(pod *v1.Pod) {
 
 	log.Log(log.ShimContext).Debug("removing pod from cache", zap.String("podName", pod.Name))
 	ctx.schedulerCache.RemovePod(pod)
+}
+
+func (ctx *Context) PreemptForeignPod(stopCtx context.Context, allocationKey, message string) {
+	pod := ctx.schedulerCache.GetPod(allocationKey)
+	if pod == nil {
+		log.Log(log.ShimContext).Debug("unable to preempt foreign pod: not found in cache",
+			zap.String("allocationKey", allocationKey))
+		return
+	}
+	if ctx.isYuniKornPod(pod) {
+		log.Log(log.ShimContext).Warn("refusing to preempt YuniKorn control-plane pod",
+			zap.String("namespace", pod.Namespace),
+			zap.String("podName", pod.Name),
+			zap.String("allocationKey", allocationKey))
+		return
+	}
+
+	podCopy := pod.DeepCopy()
+	eventMsg := "Pod preempted by YuniKorn scheduler"
+	if message != "" {
+		eventMsg = fmt.Sprintf("Pod preempted by YuniKorn scheduler: %s", message)
+	}
+	events.GetRecorder().Eventf(podCopy, nil, v1.EventTypeNormal, "Preempted", "Preempted", "%s", eventMsg)
+
+	backoff := ctx.foreignPodDeleteBackoff
+	go func(targetPod *v1.Pod) {
+		var lastErr error
+		err := wait.ExponentialBackoffWithContext(stopCtx, backoff, func(reqCtx context.Context) (bool, error) {
+			deleteErr := ctx.apiProvider.GetAPIs().KubeClient.Delete(reqCtx, targetPod)
+			if deleteErr == nil {
+				log.Log(log.ShimContext).Info("preempted foreign pod",
+					zap.String("namespace", targetPod.Namespace),
+					zap.String("podName", targetPod.Name),
+					zap.String("allocationKey", allocationKey))
+				return true, nil
+			}
+			if apierrors.IsNotFound(deleteErr) || apierrors.IsConflict(deleteErr) || apierrors.IsGone(deleteErr) {
+				log.Log(log.ShimContext).Debug("foreign pod already deleted or replaced during preemption",
+					zap.String("namespace", targetPod.Namespace),
+					zap.String("podName", targetPod.Name),
+					zap.String("allocationKey", allocationKey),
+					zap.Error(deleteErr))
+				return true, nil
+			}
+			lastErr = deleteErr
+			log.Log(log.ShimContext).Warn("failed to delete preempted foreign pod, retrying",
+				zap.String("namespace", targetPod.Namespace),
+				zap.String("podName", targetPod.Name),
+				zap.String("allocationKey", allocationKey),
+				zap.Error(deleteErr))
+			return false, nil
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				log.Log(log.ShimContext).Info("foreign pod preemption delete aborted due to context cancellation",
+					zap.String("namespace", targetPod.Namespace),
+					zap.String("podName", targetPod.Name),
+					zap.String("allocationKey", allocationKey),
+					zap.Error(err))
+				return
+			}
+			if wait.Interrupted(err) && lastErr != nil {
+				err = lastErr
+			}
+			log.Log(log.ShimContext).Error("failed to delete preempted foreign pod after retries",
+				zap.String("namespace", targetPod.Namespace),
+				zap.String("podName", targetPod.Name),
+				zap.String("allocationKey", allocationKey),
+				zap.Error(err))
+		}
+	}(podCopy)
 }
 
 // filter configMap for the scheduler
@@ -1187,9 +1270,21 @@ func (ctx *Context) addApplication(request *AddApplicationRequest) *Application 
 	return app
 }
 
-// IsPodPreemptSelfAllowed returns whether the pod may be preempted: the pod annotation takes precedence,
-// otherwise the setting of its PriorityClass is used.
+func (ctx *Context) isYuniKornPod(pod *v1.Pod) bool {
+	return pod != nil &&
+		pod.Namespace == ctx.namespace &&
+		utils.GetPodLabelValue(pod, constants.LabelApp) == constants.YunikornPod
+}
+
+// IsPodPreemptSelfAllowed returns whether the pod may be preempted: YuniKorn control-plane pods are
+// never preemptable; otherwise the pod annotation takes precedence over its PriorityClass.
 func (ctx *Context) IsPodPreemptSelfAllowed(pod *v1.Pod) bool {
+	if pod == nil {
+		return true
+	}
+	if ctx.isYuniKornPod(pod) {
+		return false
+	}
 	switch utils.GetPodAnnotationValue(pod, constants.AnnotationAllowPreemption) {
 	case constants.True:
 		return true
