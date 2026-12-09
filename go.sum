@@ -10,8 +10,8 @@ github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e h1:4dAU9FXIyQktp
 github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e/go.mod h1:cEWa1LVoE5KvSD9ONXsZrj0z6KqySlCCNKHlLzbqAt4=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=
 github.com/antlr4-go/antlr/v4 v4.13.1/go.mod h1:GKmUxMtwp6ZgGwZSva4eWPC5mS6vUAmOABFgjdkM7Nw=
-github.com/apache/yunikorn-core v0.0.0-20261207054342-b2a00e7e680d h1:ktwPInxfJVIrxpcNO+2s5T6sxhrej3pKId32FqEQF8w=
-github.com/apache/yunikorn-core v0.0.0-20261207054342-b2a00e7e680d/go.mod h1:qf0qCYX6Xlok3EaMRDthqCFA+yH4rtKsxHxKnzA131w=
+github.com/apache/yunikorn-core v0.0.0-20261208084450-dd8fea93c8b5 h1:hfYun2DpllNqDWS1ydialN8MbwDjUJ0JoBjVQbTXOsM=
+github.com/apache/yunikorn-core v0.0.0-20261208084450-dd8fea93c8b5/go.mod h1:qf0qCYX6Xlok3EaMRDthqCFA+yH4rtKsxHxKnzA131w=
 github.com/apache/yunikorn-scheduler-interface v0.0.0-20261123061408-eaf8509c2874 h1:i1tSkW7KMfLXFXpsAbAEAoBFG0KgIrjC+N/C3s2QDgE=
 github.com/apache/yunikorn-scheduler-interface v0.0.0-20261123061408-eaf8509c2874/go.mod h1:7ZkkwLSOR0RPhYFMSMlw3BVvWv1fMMa3/sLejQO7GDc=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5 h1:0CwZNZbxp69SHPdPJAN/hZIm0C4OItdklCFmMRWYpio=
