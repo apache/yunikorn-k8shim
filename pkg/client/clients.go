@@ -150,6 +150,9 @@ func (c *Clients) Run(stopCh <-chan struct{}) {
 	}
 }
 
+// initialFeatureGate is a copy of the feature gate taken at package init, before the shim overrides any defaults.
+var initialFeatureGate = feature.DefaultMutableFeatureGate.DeepCopy()
+
 // IsFeatureEnabled returns the default state of the feature for the K8s server version.
 // The K8s client-go defaults are not used as the client-go version can differ from the server version.
 func (c *Clients) IsFeatureEnabled(fName featuregate.Feature) bool {
@@ -160,15 +163,15 @@ func (c *Clients) IsFeatureEnabled(fName featuregate.Feature) bool {
 	if parsedServerVersion == nil || err != nil {
 		return false
 	}
-	return isEnabledAtVersion(feature.DefaultMutableFeatureGate.GetAllVersioned()[fName], parsedServerVersion)
+	return IsFeatureEnabledAtVersion(initialFeatureGate, fName, parsedServerVersion)
 }
 
-// isEnabledAtVersion returns the default of the latest feature spec that applies to the version, as the K8s feature
-// gate does. A spec is skipped if it requires a newer minimum compatibility version than the K8s default, which is
-// one minor version below the version.
-func isEnabledAtVersion(specs featuregate.VersionedSpecs, ver *version.Version) bool {
+// IsFeatureEnabledAtVersion returns the default of the latest spec of the feature that applies to the version, as the
+// K8s feature gate does. A spec is skipped if it requires a newer minimum compatibility version than the K8s default,
+// which is one minor version below the version.
+func IsFeatureEnabledAtVersion(gate featuregate.MutableVersionedFeatureGate, name featuregate.Feature, ver *version.Version) bool {
 	minCompatibilityVersion := ver.SubtractMinor(1)
-	for _, spec := range slices.Backward(specs) {
+	for _, spec := range slices.Backward(gate.GetAllVersioned()[name]) {
 		if spec.Version.GreaterThan(ver) {
 			continue
 		}
