@@ -115,10 +115,15 @@ func CreateAllocationForTask(appID, taskID, nodeID string, resource *si.Resource
 }
 
 // CreateAllocationForForeignPod builds the allocation request for a pod not scheduled by YuniKorn.
-// allowPreemptSelf is the opt-in resolved from the pod or its PriorityClass. Static (mirror) and
-// DaemonSet pods are never preemptable, regardless of that opt-in. Foreign pods never preempt others.
-func CreateAllocationForForeignPod(pod *v1.Pod, allowPreemptSelf bool) *si.AllocationRequest {
+// allowPreemptSelf is the soft opt-in resolved from the pod or its PriorityClass.
+// preemptable controls whether the core scheduler may consider the pod as a preemption victim at all
+// (false for YuniKorn control-plane pods). Static (mirror) and DaemonSet pods are also never preemptable,
+// regardless of allowPreemptSelf. Foreign pods never preempt others.
+func CreateAllocationForForeignPod(pod *v1.Pod, allowPreemptSelf, preemptable bool) *si.AllocationRequest {
 	podType := common.AllocTypeDefault
+	if !preemptable {
+		podType = common.AllocTypeNonPreemptable
+	}
 	daemonSet := false
 	for _, ref := range pod.OwnerReferences {
 		switch ref.Kind {

@@ -957,6 +957,7 @@ func TestUpdateForeignPodPreemptionPolicyFromAnnotation(t *testing.T) {
 	policy := allocRequest.Allocations[0].PreemptionPolicy
 	assert.Assert(t, policy != nil, "foreign allocation must carry a preemption policy")
 	assert.Assert(t, !policy.AllowPreemptSelf, "opted-out foreign pod must not be preemptable")
+	assert.Equal(t, siCommon.AllocTypeDefault, allocRequest.Allocations[0].AllocationTags[siCommon.Foreign])
 
 	// YuniKorn control-plane pod must still be tracked as a foreign allocation, but marked non-preemptable
 	allocRequest = nil
@@ -968,6 +969,7 @@ func TestUpdateForeignPodPreemptionPolicyFromAnnotation(t *testing.T) {
 	context.AddPod(ykPod)
 	assert.Assert(t, allocRequest != nil, "expected allocation request for YuniKorn control-plane pod")
 	assert.Equal(t, 1, len(allocRequest.Allocations))
+	assert.Equal(t, siCommon.AllocTypeNonPreemptable, allocRequest.Allocations[0].AllocationTags[siCommon.Foreign])
 	ykPolicy := allocRequest.Allocations[0].PreemptionPolicy
 	assert.Assert(t, ykPolicy != nil, "YuniKorn foreign allocation must carry a preemption policy")
 	assert.Assert(t, !ykPolicy.AllowPreemptSelf, "YuniKorn control-plane pod must not be preemptable")
