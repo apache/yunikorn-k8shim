@@ -21,7 +21,6 @@ package support
 import (
 	"context"
 
-	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
@@ -47,7 +46,7 @@ func Lister() *test.SharedListerMock {
 }
 
 func SharedDRAManager() *dynamicresources.DefaultDRAManager {
-	if feature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation) {
+	if client.NewMockedAPIProvider(false).GetAPIs().IsFeatureEnabled(features.DynamicResourceAllocation) {
 		resourceClaimInformer := InformerFactory(ClientSet()).Resource().V1().ResourceClaims().Informer()
 		resourceClaimCache := assumecache.NewAssumeCache(klog.NewKlogr(), resourceClaimInformer, "ResourceClaim", "", nil)
 		// Disable device taint rules in mock helper to prevent goroutine leaks in tests.
