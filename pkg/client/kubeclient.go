@@ -171,8 +171,8 @@ func (nc SchedulerKubeClient) Get(podNamespace string, podName string) (*v1.Pod,
 	pod, err := nc.clientSet.CoreV1().Pods(podNamespace).Get(context.Background(), podName, apis.GetOptions{})
 	if err != nil {
 		log.Log(log.ShimClient).Warn("failed to get pod",
-			zap.String("namespace", pod.Namespace),
-			zap.String("podName", pod.Name),
+			zap.String("namespace", podNamespace),
+			zap.String("podName", podName),
 			zap.Error(err))
 		return nil, err
 	}
@@ -191,7 +191,10 @@ func (nc SchedulerKubeClient) UpdateStatus(ctx context.Context, pod *v1.Pod) (*v
 		latestPod, getErr := nc.clientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, apis.GetOptions{})
 		if getErr != nil {
 			log.Log(log.ShimClient).Warn("failed to get latest version of Pod",
+				zap.String("namespace", pod.Namespace),
+				zap.String("podName", pod.Name),
 				zap.Error(getErr))
+			return getErr
 		}
 		latestPod.Status = newPodStatus
 
