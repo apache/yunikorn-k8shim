@@ -790,10 +790,10 @@ func (ctx *Context) setConfigMap(index int, configMap *v1.ConfigMap) map[string]
 	return schedulerconf.FlattenConfigMaps(ctx.configMaps)
 }
 
-// PreFilter evaluates given prefilter based predicates based on current context
+// PreFilter evaluates given prefilter based predicates based on current context.
+// Runs without ctx.lock or schedulerCache read lock by taking a generation-based
+// incremental snapshot before invoking predicate plugins.
 func (ctx *Context) PreFilter(name string, allocate bool) *si.PreFilterPredicatesResponse {
-	ctx.lock.RLock()
-	defer ctx.lock.RUnlock()
 	pod := ctx.schedulerCache.GetPod(name)
 	if pod == nil {
 		log.Log(log.ShimContext).Error("prefilter failed",
@@ -805,13 +805,20 @@ func (ctx *Context) PreFilter(name string, allocate bool) *si.PreFilterPredicate
 			ErrorMessage:  ErrorPodNotFound.Error(),
 		}
 	}
-	// if pod exists in cache, try to run predicates
-	// need to lock cache here as predicates need a stable view into the cache
-	ctx.schedulerCache.LockForReads()
+	// Refresh the immutable snapshot so PreFilter and subsequent Filter / PreemptionFilter
+	// calls execute lock-free against a consistent view of the cluster.
+	ctx.schedulerCache.UpdateSnapshot()
 	feasibleNodes, cycleState, err := ctx.predManager.PreFilter(pod, allocate)
-	ctx.schedulerCache.UnlockForReads()
 	if err == nil {
-		ctx.schedulerCache.StoreCycleState(pod, cycleState)
+		if !ctx.schedulerCache.StoreCycleState(pod, cycleState) {
+			log.Log(log.ShimContext).Debug("prefilter completed for removed pod, skipping cycle state storage",
+				zap.String("pod", name))
+			return &si.PreFilterPredicatesResponse{
+				FeasibleNodes: make(map[string]*si.Empty),
+				Success:       false,
+				ErrorMessage:  ErrorPodNotFound.Error(),
+			}
+		}
 		return &si.PreFilterPredicatesResponse{
 			FeasibleNodes: feasibleNodes,
 			Success:       true,
@@ -824,11 +831,9 @@ func (ctx *Context) PreFilter(name string, allocate bool) *si.PreFilterPredicate
 	}
 }
 
-// IsPodFitNode evaluates given predicates based on current context
+// IsPodFitNode evaluates given predicates based on the current immutable cache snapshot.
 func (ctx *Context) IsPodFitNode(name, node string, allocate bool) error {
-	ctx.lock.RLock()
-	defer ctx.lock.RUnlock()
-	pod, targetNode, cycleState, err := ctx.doPluginRequisiteChecks(name, node)
+	pod, targetNode, cycleState, err := ctx.doPredicateRequisiteChecks(name, node)
 	if err != nil {
 		log.Log(log.ShimContext).Error("filter failed",
 			zap.Error(err),
@@ -836,18 +841,12 @@ func (ctx *Context) IsPodFitNode(name, node string, allocate bool) error {
 			zap.String("node", node))
 		return err
 	}
-	// need to lock cache here as predicates need a stable view into the cache
-	ctx.schedulerCache.LockForReads()
-	defer ctx.schedulerCache.UnlockForReads()
-	err = ctx.predManager.Filter(pod, targetNode, cycleState, allocate)
-	return err
+	return ctx.predManager.Filter(pod, targetNode, cycleState, allocate)
 }
 
 func (ctx *Context) IsPodFitNodeViaPreemption(name, node string, allocations []string, startIndex int) *si.PreemptionPredicatesResponse {
-	ctx.lock.RLock()
-	defer ctx.lock.RUnlock()
 	pluginErrors := make(map[string]int32)
-	pod, targetNode, cycleState, err := ctx.doPluginRequisiteChecks(name, node)
+	pod, targetNode, cycleState, err := ctx.doPredicateRequisiteChecks(name, node)
 	if err != nil {
 		pluginErrors[err.Error()]++
 		log.Log(log.ShimContext).Error("failed running Preemption filter plugin",
@@ -868,11 +867,7 @@ func (ctx *Context) IsPodFitNodeViaPreemption(name, node string, allocations []s
 		victims[index] = victim
 	}
 
-	// need to lock cache here as predicates need a stable view into the cache
-	ctx.schedulerCache.LockForReads()
-	defer ctx.schedulerCache.UnlockForReads()
-
-	// check predicates for a match
+	// check predicates for a match on the immutable snapshot node
 	var index int
 	if index, pluginErrors = ctx.predManager.PreemptionFilter(pod, targetNode, cycleState, victims, startIndex); index != -1 {
 		return &si.PreemptionPredicatesResponse{
@@ -885,6 +880,22 @@ func (ctx *Context) IsPodFitNodeViaPreemption(name, node string, allocations []s
 		Index:        -1,
 		ErrorMessage: pluginErrors,
 	}
+}
+
+func (ctx *Context) doPredicateRequisiteChecks(name, node string) (*v1.Pod, *framework.NodeInfo, *framework.CycleState, error) {
+	pod := ctx.schedulerCache.GetPod(name)
+	if pod == nil {
+		return nil, nil, nil, ErrorPodNotFound
+	}
+	targetNode := ctx.schedulerCache.GetSnapshot().GetNode(node)
+	if targetNode == nil {
+		return nil, nil, nil, ErrorNodeNotFound
+	}
+	cycleState := ctx.schedulerCache.GetCycleState(pod)
+	if cycleState == nil {
+		return nil, nil, nil, ErrorCycleStateNotFound
+	}
+	return pod, targetNode, cycleState, nil
 }
 
 func (ctx *Context) doPluginRequisiteChecks(name, node string) (*v1.Pod, *framework.NodeInfo, *framework.CycleState, error) {
