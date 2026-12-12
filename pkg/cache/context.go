@@ -71,6 +71,7 @@ var (
 	ErrorPodNotFound        = errors.New("predicates were not run because pod was not found in cache")
 	ErrorNodeNotFound       = errors.New("predicates were not run because node was not found in cache")
 	ErrorCycleStateNotFound = errors.New("predicates were not run because pod's cycle state was not found in cache")
+	errPodRemoved           = errors.New("pod was removed")
 
 	defaultForeignPodDeleteBackoff = wait.Backoff{
 		Steps:    5,
@@ -1030,7 +1031,7 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 			stored := ctx.schedulerCache.DeletePodVolumes(podKey)
 			if stored == nil && ctx.schedulerCache.GetPod(podKey) == nil {
 				// the pod was removed during the bind; the prefix stops the retries
-				return fmt.Errorf("binding volumes: pod %s was removed", pod.Name)
+				return fmt.Errorf("binding volumes: %w: %s", errPodRemoved, pod.Name)
 			}
 			err = ctx.apiProvider.GetAPIs().VolumeBinder.BindPodVolumes(context.Background(), assumedPod, volumes)
 			if err != nil {

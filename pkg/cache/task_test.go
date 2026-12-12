@@ -1560,7 +1560,7 @@ func TestPostTaskAllocated_VolumeBindExhaustedReschedules(t *testing.T) {
 }
 
 // TestPostTaskAllocated_RevertsPodVolumes verifies that the volumes AssumePod assumed are reverted once
-// when a bind fails before BindPodVolumes, and not when it fails later.
+// when a bind fails before BindPodVolumes, and not when it fails later. A deleted pod is released, not rolled back.
 func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 	deleteNode := func(ctx *Context, _ *test.VolumeBinderMock) {
 		ctx.deleteNode(ctx.schedulerCache.GetNode(fakeNodeName).Node())
@@ -1585,6 +1585,7 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 		name        string
 		setup       func(ctx *Context, binder *test.VolumeBinderMock)
 		deletesPod  bool
+		released    bool
 		volumeBinds int32
 		podBinds    int32
 		reverts     int
@@ -1592,7 +1593,7 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 		{name: "node deleted before the volume bind", setup: deleteNode, reverts: 1},
 		{name: "volume conflict before the volume bind", setup: conflictVolumes, reverts: 1},
 		{name: "volume bind fails", setup: failVolumeBind, volumeBinds: 2},
-		{name: "pod deleted during the volume lookup", setup: deleteAtLookup, deletesPod: true, reverts: 1},
+		{name: "pod deleted during the volume lookup", setup: deleteAtLookup, deletesPod: true, released: true, reverts: 1},
 		{name: "pod removed from the cache during the volume lookup", setup: removeAtLookup, volumeBinds: 1, podBinds: 2},
 		{name: "pod deleted during the volume bind", setup: deleteAtBind, deletesPod: true, volumeBinds: 1, podBinds: 2},
 		{name: "pod bind fails after the volume bind", volumeBinds: 1, podBinds: 2},
@@ -1614,16 +1615,24 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 				return fmt.Errorf("permanent bind error")
 			})
 			var rollbackSent atomic.Bool
+			var releases atomic.Int32
 			apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
 				if request.Releases != nil {
 					for _, rel := range request.Releases.AllocationsToRelease {
-						if rel.TerminationType == si.TerminationType_SCHEDULING_FAILED_ON_RM {
+						switch rel.TerminationType {
+						case si.TerminationType_SCHEDULING_FAILED_ON_RM:
 							rollbackSent.Store(true)
+						case si.TerminationType_STOPPED_BY_RM:
+							releases.Add(1)
 						}
 					}
 				}
 				return nil
 			})
+			if tt.released {
+				// a New app defers releases
+				mockedContext.getApplication(appID).sm.SetState(ApplicationStates().Running)
+			}
 
 			assert.NilError(t, mockedContext.AssumePod(pod1UID, fakeNodeName))
 			if tt.setup != nil {
@@ -1635,8 +1644,15 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 			err := task.handle(NewAllocateTaskEvent(appID, task.taskID, pod1UID, fakeNodeName))
 			assert.NilError(t, err, "failed to handle AllocateTask event")
 
-			err = utils.WaitForCondition(rollbackSent.Load, 10*time.Millisecond, 3*time.Second)
-			assert.NilError(t, err, "SCHEDULING_FAILED_ON_RM release request should be sent")
+			if tt.released {
+				// one from the bind, one from the CompleteTask of the delete
+				err = utils.WaitForCondition(func() bool { return releases.Load() == 2 }, 10*time.Millisecond, 3*time.Second)
+				assert.NilError(t, err, "STOPPED_BY_RM release request should be sent")
+				assert.Assert(t, !rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should not be sent")
+			} else {
+				err = utils.WaitForCondition(rollbackSent.Load, 10*time.Millisecond, 3*time.Second)
+				assert.NilError(t, err, "SCHEDULING_FAILED_ON_RM release request should be sent")
+			}
 			assert.Equal(t, tt.reverts, binder.RevertCalledCount())
 			assert.Equal(t, tt.volumeBinds, binder.GetBindCount(), "BindPodVolumes calls")
 			assert.Equal(t, tt.podBinds, podBinds.Load(), "pod bind calls")

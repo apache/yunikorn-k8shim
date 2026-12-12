@@ -20,6 +20,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -414,6 +415,10 @@ func (task *Task) postTaskAllocated() {
 			}, func() error {
 				return task.context.bindPodVolumes(pod)
 			}); err != nil {
+				if errors.Is(err, errPodRemoved) {
+					task.releaseRemovedPod(pod, cycleState, nodeName, hasDRABindings)
+					return
+				}
 				log.Log(log.ShimCacheTask).Error("bind volumes to pod failed after retries",
 					zap.String("taskID", task.taskID),
 					zap.Bool("hasDRABindings", hasDRABindings),
@@ -440,15 +445,7 @@ func (task *Task) postTaskAllocated() {
 			return task.context.apiProvider.GetAPIs().KubeClient.Bind(pod, nodeName)
 		}); err != nil {
 			if apierrors.IsNotFound(err) {
-				// a rollback would leave the core an ask for a pod that no longer exists
-				log.Log(log.ShimCacheTask).Info("pod was deleted before it was bound, releasing the allocation",
-					zap.String("taskID", task.taskID),
-					zap.String("podName", pod.Name))
-				task.releaseAllocation(task.GetTaskState(), false)
-				task.lock.Unlock()
-				if hasDRABindings {
-					task.context.unreserve(pod, cycleState, nodeName)
-				}
+				task.releaseRemovedPod(pod, cycleState, nodeName, hasDRABindings)
 				return
 			}
 			log.Log(log.ShimCacheTask).Error("bind pod to node failed after retries",
@@ -839,6 +836,19 @@ func (task *Task) rescheduleOnBindFailure(allocationKey, nodeID string, cycleSta
 		task.context.unreserve(podCopy, cycleState, nodeID)
 	}
 	task.rollbackAllocation(podCopy, appID, partition, allocationKey, eventReason, eventMsg)
+}
+
+// releaseRemovedPod releases the allocation of a pod gone before its bind, as a rollback would leave the core an ask for it.
+// It unlocks task.lock, which the caller holds.
+func (task *Task) releaseRemovedPod(pod *v1.Pod, cycleState *framework.CycleState, nodeName string, hasDRABindings bool) {
+	log.Log(log.ShimCacheTask).Info("pod was removed before it was bound, releasing the allocation",
+		zap.String("taskID", task.taskID),
+		zap.String("podName", pod.Name))
+	task.releaseAllocation(task.GetTaskState(), false)
+	task.lock.Unlock()
+	if hasDRABindings {
+		task.context.unreserve(pod, cycleState, nodeName)
+	}
 }
 
 func (task *Task) SetTaskPod(pod *v1.Pod) {
