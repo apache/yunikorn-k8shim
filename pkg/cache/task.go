@@ -20,6 +20,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/looplab/fsm"
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
@@ -353,7 +355,8 @@ func (task *Task) postTaskPending() {
 // so we do a delay binding, background process, to avoid blocking main process.
 // Volume binding and pod binding are retried with a backoff; if they ultimately fail
 // the allocation is rolled back to a pending ask so the core can re-schedule the task
-// on a different node. On success we move the task to the next state BOUND.
+// on a different node. A pod deleted before it is bound is released instead.
+// On success we move the task to the next state BOUND.
 func (task *Task) postTaskAllocated() {
 	// Snapshot the fields needed for binding before launching the goroutine without re-acquiring the lock.
 	// We already hold task.lock (via task.handle()) during state transitions.
@@ -412,6 +415,10 @@ func (task *Task) postTaskAllocated() {
 			}, func() error {
 				return task.context.bindPodVolumes(pod)
 			}); err != nil {
+				if errors.Is(err, errPodRemoved) {
+					task.releaseRemovedPod(pod, cycleState, nodeName, hasDRABindings)
+					return
+				}
 				log.Log(log.ShimCacheTask).Error("bind volumes to pod failed after retries",
 					zap.String("taskID", task.taskID),
 					zap.Bool("hasDRABindings", hasDRABindings),
@@ -428,12 +435,19 @@ func (task *Task) postTaskAllocated() {
 			zap.String("podUID", string(pod.UID)))
 
 		if err := retry.OnError(retryBackoff, func(err error) bool {
+			if apierrors.IsNotFound(err) {
+				return false
+			}
 			log.Log(log.ShimCacheTask).Error("bind pod to node failed, retrying",
 				zap.String("taskID", task.taskID), zap.Error(err))
 			return true
 		}, func() error {
 			return task.context.apiProvider.GetAPIs().KubeClient.Bind(pod, nodeName)
 		}); err != nil {
+			if apierrors.IsNotFound(err) {
+				task.releaseRemovedPod(pod, cycleState, nodeName, hasDRABindings)
+				return
+			}
 			log.Log(log.ShimCacheTask).Error("bind pod to node failed after retries",
 				zap.String("taskID", task.taskID), zap.Error(err))
 			task.lock.Unlock()
@@ -822,6 +836,19 @@ func (task *Task) rescheduleOnBindFailure(allocationKey, nodeID string, cycleSta
 		task.context.unreserve(podCopy, cycleState, nodeID)
 	}
 	task.rollbackAllocation(podCopy, appID, partition, allocationKey, eventReason, eventMsg)
+}
+
+// releaseRemovedPod releases the allocation of a pod gone before its bind, as a rollback would leave the core an ask for it.
+// It unlocks task.lock, which the caller holds.
+func (task *Task) releaseRemovedPod(pod *v1.Pod, cycleState *framework.CycleState, nodeName string, hasDRABindings bool) {
+	log.Log(log.ShimCacheTask).Info("pod was removed before it was bound, releasing the allocation",
+		zap.String("taskID", task.taskID),
+		zap.String("podName", pod.Name))
+	task.releaseAllocation(task.GetTaskState(), false)
+	task.lock.Unlock()
+	if hasDRABindings {
+		task.context.unreserve(pod, cycleState, nodeName)
+	}
 }
 
 func (task *Task) SetTaskPod(pod *v1.Pod) {

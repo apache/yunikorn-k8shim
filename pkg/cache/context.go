@@ -71,6 +71,7 @@ var (
 	ErrorPodNotFound        = errors.New("predicates were not run because pod was not found in cache")
 	ErrorNodeNotFound       = errors.New("predicates were not run because node was not found in cache")
 	ErrorCycleStateNotFound = errors.New("predicates were not run because pod's cycle state was not found in cache")
+	errPodRemoved           = errors.New("pod was removed")
 
 	defaultForeignPodDeleteBackoff = wait.Backoff{
 		Steps:    5,
@@ -1030,7 +1031,7 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 			stored := ctx.schedulerCache.DeletePodVolumes(podKey)
 			if stored == nil && ctx.schedulerCache.GetPod(podKey) == nil {
 				// the pod was removed during the bind; the prefix stops the retries
-				return fmt.Errorf("binding volumes: pod %s was removed", pod.Name)
+				return fmt.Errorf("binding volumes: %w: %s", errPodRemoved, pod.Name)
 			}
 			err = ctx.apiProvider.GetAPIs().VolumeBinder.BindPodVolumes(context.Background(), assumedPod, volumes)
 			if err != nil {
@@ -1039,11 +1040,25 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 					zap.String("nodeName", assumedPod.Spec.NodeName),
 					zap.Int("dynamicProvisions", len(volumes.DynamicProvisions)),
 					zap.Int("staticBindings", len(volumes.StaticBindings)))
+				if isPodNotFound(err) {
+					return fmt.Errorf("%w: %w", err, errPodRemoved)
+				}
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// isPodNotFound reports whether the volume binder did not find the pod. It returns a NotFound for a missing node too.
+func isPodNotFound(err error) bool {
+	var status apierrors.APIStatus
+	if !apierrors.IsNotFound(err) || !errors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	// the pod lister sets the kind to "pod"
+	return details != nil && details.Kind == "pod"
 }
 
 // assume a pod will be running on a node, in scheduler, we maintain
