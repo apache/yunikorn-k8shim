@@ -1320,6 +1320,34 @@ func (ctx *Context) RemoveApplication(appID string) {
 	delete(ctx.applications, appID)
 }
 
+// RemoveFailedApplication removes a Failed application once the tasks it failed with have terminated,
+// and adds pods that joined it later to a new application with the same ID.
+func (ctx *Context) RemoveFailedApplication(appID string) {
+	ctx.lock.Lock()
+	defer ctx.lock.Unlock()
+	app := ctx.getApplication(appID)
+	if app == nil || app.GetApplicationState() != ApplicationStates().Failed {
+		return
+	}
+	taskIDs, removable := app.getTasksAddedAfterFailure()
+	if !removable {
+		return
+	}
+	delete(ctx.applications, appID)
+	for _, taskID := range taskIDs {
+		// the cache drops a terminated pod at once, the task completes asynchronously
+		pod := ctx.schedulerCache.GetPod(taskID)
+		if pod == nil {
+			continue
+		}
+		log.Log(log.ShimContext).Info("adding pod that arrived after its application failed to a new application",
+			zap.String("appID", appID),
+			zap.String("taskID", taskID),
+			zap.String("podName", pod.Name))
+		ctx.ensureAppAndTaskCreated(pod, nil)
+	}
+}
+
 func (ctx *Context) RemoveCompletedApplication(appID string) {
 	ctx.lock.Lock()
 	defer ctx.lock.Unlock()
