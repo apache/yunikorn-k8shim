@@ -33,6 +33,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	listersv1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
@@ -1581,11 +1583,20 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 	deleteAtBind := func(ctx *Context, binder *test.VolumeBinderMock) {
 		binder.MockBindPodVolumesFn(func() { ctx.DeletePod(ctx.schedulerCache.GetPod(pod1UID)) })
 	}
+	// the binder looks up the pod and the node in the listers, which can be ahead of the scheduler cache
+	podNotFound := func(_ *Context, binder *test.VolumeBinderMock) {
+		_, err := listersv1.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)).Pods(namespace).Get(podName1)
+		binder.SetBindPodVolumesError(fmt.Errorf("binding volumes: pod does not exist any more: %w", err))
+	}
+	nodeNotFound := func(_ *Context, binder *test.VolumeBinderMock) {
+		_, err := listersv1.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)).Get(fakeNodeName)
+		binder.SetBindPodVolumesError(fmt.Errorf("binding volumes: failed to get node: %w", err))
+	}
 	tests := []struct {
 		name        string
 		setup       func(ctx *Context, binder *test.VolumeBinderMock)
 		deletesPod  bool
-		released    bool
+		releases    int32 // rolled back if 0
 		volumeBinds int32
 		podBinds    int32
 		reverts     int
@@ -1593,9 +1604,11 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 		{name: "node deleted before the volume bind", setup: deleteNode, reverts: 1},
 		{name: "volume conflict before the volume bind", setup: conflictVolumes, reverts: 1},
 		{name: "volume bind fails", setup: failVolumeBind, volumeBinds: 2},
-		{name: "pod deleted during the volume lookup", setup: deleteAtLookup, deletesPod: true, released: true, reverts: 1},
+		{name: "pod deleted during the volume lookup", setup: deleteAtLookup, deletesPod: true, releases: 2, reverts: 1},
 		{name: "pod removed from the cache during the volume lookup", setup: removeAtLookup, volumeBinds: 1, podBinds: 2},
 		{name: "pod deleted during the volume bind", setup: deleteAtBind, deletesPod: true, volumeBinds: 1, podBinds: 2},
+		{name: "pod not found during the volume bind", setup: podNotFound, releases: 1, volumeBinds: 1},
+		{name: "node not found during the volume bind", setup: nodeNotFound, volumeBinds: 1},
 		{name: "pod bind fails after the volume bind", volumeBinds: 1, podBinds: 2},
 	}
 	for _, tt := range tests {
@@ -1629,7 +1642,7 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 				}
 				return nil
 			})
-			if tt.released {
+			if tt.releases > 0 {
 				// a New app defers releases
 				mockedContext.getApplication(appID).sm.SetState(ApplicationStates().Running)
 			}
@@ -1644,9 +1657,9 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 			err := task.handle(NewAllocateTaskEvent(appID, task.taskID, pod1UID, fakeNodeName))
 			assert.NilError(t, err, "failed to handle AllocateTask event")
 
-			if tt.released {
-				// one from the bind, one from the CompleteTask of the delete
-				err = utils.WaitForCondition(func() bool { return releases.Load() == 2 }, 10*time.Millisecond, 3*time.Second)
+			if tt.releases > 0 {
+				// one from the bind, and one from the CompleteTask of a delete
+				err = utils.WaitForCondition(func() bool { return releases.Load() == tt.releases }, 10*time.Millisecond, 3*time.Second)
 				assert.NilError(t, err, "STOPPED_BY_RM release request should be sent")
 				assert.Assert(t, !rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should not be sent")
 			} else {

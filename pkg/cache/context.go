@@ -1040,11 +1040,25 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 					zap.String("nodeName", assumedPod.Spec.NodeName),
 					zap.Int("dynamicProvisions", len(volumes.DynamicProvisions)),
 					zap.Int("staticBindings", len(volumes.StaticBindings)))
+				if isPodNotFound(err) {
+					return fmt.Errorf("%w: %w", err, errPodRemoved)
+				}
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// isPodNotFound reports whether the volume binder did not find the pod. It returns a NotFound for a missing node too.
+func isPodNotFound(err error) bool {
+	var status apierrors.APIStatus
+	if !apierrors.IsNotFound(err) || !errors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	// the pod lister sets the kind to "pod"
+	return details != nil && details.Kind == "pod"
 }
 
 // assume a pod will be running on a node, in scheduler, we maintain
