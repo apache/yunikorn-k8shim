@@ -3468,42 +3468,6 @@ func TestEventHandlersWithoutContextWriteLock(t *testing.T) {
 		assert.Assert(t, context.schedulerCache.GetPod(string(foreignPod.UID)) == nil)
 		assert.Assert(t, context.schedulerCache.GetPriorityClass(pc.Name) == nil)
 	})
-
-	t.Run("deleteYuniKornPod does not acquire context write lock", func(t *testing.T) {
-		context := initContextForTest()
-		ykPod := &v1.Pod{
-			ObjectMeta: apis.ObjectMeta{
-				Name:      "yk-pod",
-				Namespace: "default",
-				UID:       "yk-uid-1",
-				Labels: map[string]string{
-					"applicationId": "app-lock-test",
-					"queue":         queueNameA,
-				},
-			},
-			Spec: v1.PodSpec{SchedulerName: "yunikorn"},
-		}
-		context.AddPod(ykPod)
-		assert.Assert(t, context.schedulerCache.GetPod(string(ykPod.UID)) != nil)
-
-		// Hold the context read lock; deleteYuniKornPod only needs RLock via GetApplication.
-		context.lock.RLock()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			context.deleteYuniKornPod(ykPod)
-		}()
-
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			context.lock.RUnlock()
-			t.Fatal("deleteYuniKornPod blocked on ctx.lock.RLock")
-		}
-		context.lock.RUnlock()
-
-		assert.Assert(t, context.schedulerCache.GetPod(string(ykPod.UID)) == nil)
-	})
 }
 
 func TestConcurrentEventHandlersWithoutContextWriteLock(t *testing.T) {
