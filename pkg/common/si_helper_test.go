@@ -442,7 +442,7 @@ func TestCreateAllocationForForeignPod(t *testing.T) {
 		},
 	}
 
-	allocReq := CreateAllocationForForeignPod(pod, true)
+	allocReq := CreateAllocationForForeignPod(pod, true, true)
 	assert.Equal(t, 1, len(allocReq.Allocations))
 	assert.Equal(t, "mycluster", allocReq.RmID)
 	assert.Assert(t, allocReq.Releases == nil)
@@ -469,7 +469,7 @@ func TestCreateAllocationForForeignPod(t *testing.T) {
 			Kind: "Node",
 		},
 	}
-	allocReq = CreateAllocationForForeignPod(pod, true)
+	allocReq = CreateAllocationForForeignPod(pod, true, true)
 	assert.Equal(t, 5, len(alloc.AllocationTags))
 	alloc = allocReq.Allocations[0]
 	assert.Equal(t, common.AllocTypeStatic, alloc.AllocationTags[common.Foreign])
@@ -496,16 +496,18 @@ func TestCreateAllocationForForeignPodPreemption(t *testing.T) {
 		ownerKind        string
 		affinity         *v1.Affinity
 		allowPreemptSelf bool
+		preemptable      bool
 		expectSelf       bool
 		expectType       string
 		expectReqNode    string
 	}{
-		{"plain pod, allowed", "", nil, true, true, common.AllocTypeDefault, ""},
-		{"plain pod, opted out", "", nil, false, false, common.AllocTypeDefault, ""},
-		{"replicaset pod, allowed", "ReplicaSet", nil, true, true, common.AllocTypeDefault, ""},
-		{"static pod", "Node", nil, true, false, common.AllocTypeStatic, ""},
-		{"daemonset pod without affinity", "DaemonSet", nil, true, false, common.AllocTypeDefault, nodeID},
-		{"daemonset pod with affinity", "DaemonSet", dsAffinity, true, false, common.AllocTypeDefault, "affinity-node"},
+		{"plain pod, allowed", "", nil, true, true, true, common.AllocTypeDefault, ""},
+		{"plain pod, opted out", "", nil, false, true, false, common.AllocTypeDefault, ""},
+		{"replicaset pod, allowed", "ReplicaSet", nil, true, true, true, common.AllocTypeDefault, ""},
+		{"non-preemptable yunikorn pod", "ReplicaSet", nil, true, false, false, common.AllocTypeNonPreemptable, ""},
+		{"static pod", "Node", nil, true, true, false, common.AllocTypeStatic, ""},
+		{"daemonset pod without affinity", "DaemonSet", nil, true, true, false, common.AllocTypeDefault, nodeID},
+		{"daemonset pod with affinity", "DaemonSet", dsAffinity, true, true, false, common.AllocTypeDefault, "affinity-node"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -516,7 +518,7 @@ func TestCreateAllocationForForeignPodPreemption(t *testing.T) {
 			if tt.ownerKind != "" {
 				pod.OwnerReferences = []apis.OwnerReference{{Kind: tt.ownerKind, Name: "owner"}}
 			}
-			alloc := CreateAllocationForForeignPod(pod, tt.allowPreemptSelf).Allocations[0]
+			alloc := CreateAllocationForForeignPod(pod, tt.allowPreemptSelf, tt.preemptable).Allocations[0]
 			assert.Assert(t, alloc.PreemptionPolicy != nil, "preemption policy not set")
 			assert.Equal(t, tt.expectSelf, alloc.PreemptionPolicy.AllowPreemptSelf)
 			assert.Assert(t, !alloc.PreemptionPolicy.AllowPreemptOther, "foreign pod must not preempt others")

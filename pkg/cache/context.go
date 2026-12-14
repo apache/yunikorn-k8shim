@@ -469,7 +469,7 @@ func (ctx *Context) updateForeignPod(oldPod, pod *v1.Pod) {
 				zap.String("podStatusBefore", podStatusBefore),
 				zap.String("podStatusCurrent", string(pod.Status.Phase)))
 			if oldPod == nil || (pod.DeletionTimestamp == nil && !common.Equals(common.GetPodResource(oldPod), common.GetPodResource(pod))) {
-				allocReq := common.CreateAllocationForForeignPod(pod, ctx.IsPodPreemptSelfAllowed(pod))
+				allocReq := common.CreateAllocationForForeignPod(pod, ctx.IsPodPreemptSelfAllowed(pod), !ctx.isYuniKornPod(pod))
 				if err := ctx.apiProvider.GetAPIs().SchedulerAPI.UpdateAllocation(allocReq); err != nil {
 					log.Log(log.ShimContext).Error("failed to add foreign allocation to the core",
 						zap.Error(err))
