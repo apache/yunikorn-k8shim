@@ -29,11 +29,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/apache/yunikorn-core/pkg/common/configs"
+	"github.com/apache/yunikorn-core/pkg/webservice/dao"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	tests "github.com/apache/yunikorn-k8shim/test/e2e"
+	"github.com/apache/yunikorn-k8shim/test/e2e/framework/configmanager"
 	"github.com/apache/yunikorn-k8shim/test/e2e/framework/helpers/common"
 	"github.com/apache/yunikorn-k8shim/test/e2e/framework/helpers/k8s"
 	"github.com/apache/yunikorn-k8shim/test/e2e/framework/helpers/yunikorn"
+	siCommon "github.com/apache/yunikorn-scheduler-interface/lib/go/common"
 )
 
 var suiteName string
@@ -633,6 +636,201 @@ var _ = ginkgo.Describe("Preemption", func() {
 			}
 			return true
 		}, 30*time.Second, time.Second).Should(gomega.BeTrue(), "preempted foreign allocation should be removed from YuniKorn core")
+	})
+
+	ginkgo.It("Verify_yunikorn_control_plane_pod_not_preempted", func() {
+		ginkgo.By("Locating a Worker node hosting a YuniKorn control-plane pod")
+		ykPodList, err := kClient.ListPodsByLabelSelector(
+			configmanager.YuniKornTestConfig.YkNamespace,
+			fmt.Sprintf("%s=%s", constants.LabelApp, constants.YunikornPod),
+		)
+		gomega.Ω(err).NotTo(HaveOccurred())
+
+		nodeList, err := kClient.GetNodes()
+		gomega.Ω(err).NotTo(HaveOccurred())
+		computeNodes := make(map[string]bool, len(nodeList.Items))
+		for i := range nodeList.Items {
+			n := &nodeList.Items[i]
+			if !k8s.IsMasterNode(n) && k8s.IsComputeNode(n) {
+				computeNodes[n.Name] = true
+			}
+		}
+
+		var targetYkPod *v1.Pod
+		for i := range ykPodList.Items {
+			p := &ykPodList.Items[i]
+			if p.DeletionTimestamp == nil && p.Status.Phase == v1.PodRunning && computeNodes[p.Spec.NodeName] {
+				targetYkPod = p
+				break
+			}
+		}
+		gomega.Ω(targetYkPod).NotTo(gomega.BeNil(), "expected at least one running YuniKorn control-plane pod")
+		ykNodeName := targetYkPod.Spec.NodeName
+		ykPodUID := string(targetYkPod.UID)
+
+		// Untaint ykNodeName temporarily if it was tainted by BeforeSuite so we can schedule a foreign victim on it
+		untainted := false
+		for _, tn := range nodesToTaint {
+			if tn == ykNodeName {
+				gomega.Ω(kClient.UntaintNode(ykNodeName, taintKey)).To(gomega.Succeed())
+				untainted = true
+				break
+			}
+		}
+		if untainted {
+			ginkgo.DeferCleanup(func() {
+				gomega.Ω(kClient.TaintNode(ykNodeName, taintKey, "value", v1.TaintEffectNoSchedule)).To(gomega.Succeed())
+			})
+		}
+
+		// Verify core tracks the YuniKorn pod with AllocTypeNonPreemptable and preemptable=false
+		var ykNodeAvailMem int64
+		gomega.Eventually(func() bool {
+			nodesDAO, nErr := restClient.GetNodes(constants.DefaultPartition)
+			if nErr != nil || nodesDAO == nil {
+				return false
+			}
+			for _, n := range *nodesDAO {
+				if n.NodeID != ykNodeName {
+					continue
+				}
+				ykNodeAvailMem = n.Available["memory"] / (1000 * 1000)
+				for _, fa := range n.ForeignAllocations {
+					if fa.AllocationKey == ykPodUID {
+						return !fa.Preemptable && fa.AllocationTags[siCommon.Foreign] == siCommon.AllocTypeNonPreemptable
+					}
+				}
+			}
+			return false
+		}, 30*time.Second, time.Second).Should(gomega.BeTrue(),
+			"YuniKorn control-plane pod must be tracked in core with AllocTypeNonPreemptable and preemptable=false")
+		gomega.Ω(ykNodeAvailMem).To(gomega.BeNumerically(">", 0))
+
+		foreignPodMem := ykNodeAvailMem / 4
+		preemptorPodMem := ykNodeAvailMem / 3
+		ginkgo.By(fmt.Sprintf("Configuring root.sandbox1 with guaranteed memory %dM", ykNodeAvailMem))
+		yunikorn.UpdateCustomConfigMapWrapper(oldConfigMap, "", func(sc *configs.SchedulerConfig) error {
+			sc.Partitions[0].PlacementRules = nil
+			return common.AddQueue(sc, "default", "root", configs.QueueConfig{
+				Name:       "sandbox1",
+				Resources:  configs.Resources{Guaranteed: map[string]string{"memory": fmt.Sprintf("%dM", ykNodeAvailMem)}},
+				Properties: map[string]string{"preemption.delay": "1s"},
+			})
+		})
+
+		foreignNS := "foreign-yk-" + common.RandSeq(5)
+		_, err = kClient.CreateNamespace(foreignNS, map[string]string{
+			constants.AnnotationEnableYuniKorn: constants.False,
+		})
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ginkgo.DeferCleanup(func() {
+			tests.DumpClusterInfoIfSpecFailed(suiteName, []string{foreignNS})
+			gomega.Ω(kClient.TearDownNamespace(foreignNS)).To(gomega.Succeed())
+		})
+
+		foreignLowPC := schedulingv1.PriorityClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "foreign-yk-low-" + common.RandSeq(4)},
+			Value:      10,
+		}
+		ykHighPC := schedulingv1.PriorityClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "yk-preemptor-high-" + common.RandSeq(4)},
+			Value:      1000,
+		}
+		_, err = kClient.CreatePriorityClass(&foreignLowPC)
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ginkgo.DeferCleanup(func() { gomega.Ω(kClient.DeletePriorityClass(foreignLowPC.Name)).To(gomega.Succeed()) })
+		_, err = kClient.CreatePriorityClass(&ykHighPC)
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ginkgo.DeferCleanup(func() { gomega.Ω(kClient.DeletePriorityClass(ykHighPC.Name)).To(gomega.Succeed()) })
+
+		// Place 3 opted-out foreign pods on ykNodeName (~75% of available memory).
+		// Even though YuniKorn's control-plane pod has priority 0 (< 10) on the same node,
+		// core must ignore it because of AllocTypeNonPreemptable and preempt one of the opted-out foreign pods instead.
+		foreignUIDs := make(map[string]string, 3)
+		for i := 1; i <= 3; i++ {
+			fName := fmt.Sprintf("foreign-opted-out-%d", i)
+			fObj, podErr := k8s.InitSleepPod(k8s.SleepPodConfig{
+				Name:     fName,
+				NS:       foreignNS,
+				Mem:      foreignPodMem,
+				Time:     600,
+				Optedout: k8s.Deny,
+				Labels:   map[string]string{"app": fName},
+			})
+			gomega.Ω(podErr).NotTo(HaveOccurred())
+			fObj.Spec.SchedulerName = v1.DefaultSchedulerName
+			fObj.Spec.PriorityClassName = foreignLowPC.Name
+			fObj.Spec.NodeSelector = map[string]string{v1.LabelHostname: ykNodeName}
+			delete(fObj.Labels, "applicationId")
+
+			created, createErr := kClient.CreatePod(fObj, foreignNS)
+			gomega.Ω(createErr).NotTo(HaveOccurred())
+			foreignUIDs[fName] = string(created.UID)
+			gomega.Ω(kClient.WaitForPodRunning(foreignNS, fName, 60*time.Second)).To(gomega.Succeed())
+		}
+
+		gomega.Eventually(func() int {
+			nodesDAO, nErr := restClient.GetNodes(constants.DefaultPartition)
+			if nErr != nil || nodesDAO == nil {
+				return 0
+			}
+			matched := 0
+			for _, n := range *nodesDAO {
+				if n.NodeID != ykNodeName {
+					continue
+				}
+				for _, fa := range n.ForeignAllocations {
+					for _, uid := range foreignUIDs {
+						if fa.AllocationKey == uid {
+							matched++
+						}
+					}
+				}
+			}
+			return matched
+		}, 30*time.Second, time.Second).Should(gomega.Equal(3))
+
+		ginkgo.By("Deploying higher-priority YuniKorn pod pinned to the YuniKorn pod's node")
+		ykPodObj, err := k8s.InitSleepPod(k8s.SleepPodConfig{
+			Name:     "yk-preemptor-on-yknode",
+			NS:       dev,
+			Mem:      preemptorPodMem,
+			Time:     600,
+			Optedout: k8s.Allow,
+			Labels:   map[string]string{"queue": "root.sandbox1"},
+		})
+		gomega.Ω(err).NotTo(HaveOccurred())
+		ykPodObj.Spec.PriorityClassName = ykHighPC.Name
+		ykPodObj.Spec.NodeSelector = map[string]string{v1.LabelHostname: ykNodeName}
+		ykCreated, err := kClient.CreatePod(ykPodObj, dev)
+		gomega.Ω(err).NotTo(HaveOccurred())
+
+		gomega.Ω(kClient.WaitForPodRunning(dev, ykCreated.Name, 90*time.Second)).To(gomega.Succeed())
+
+		ginkgo.By("Verifying YuniKorn control-plane pod was NOT preempted and its UID is unchanged")
+		currentYkPod, err := kClient.GetPod(targetYkPod.Name, configmanager.YuniKornTestConfig.YkNamespace)
+		gomega.Ω(err).NotTo(HaveOccurred())
+		gomega.Ω(string(currentYkPod.UID)).To(gomega.Equal(ykPodUID), "YuniKorn control-plane pod must not be recreated/preempted")
+		gomega.Ω(currentYkPod.DeletionTimestamp).To(gomega.BeNil())
+		gomega.Ω(currentYkPod.Status.Phase).To(gomega.Equal(v1.PodRunning))
+
+		// Verify foreign allocation for YuniKorn pod is still intact in core
+		nodesDAO, err := restClient.GetNodes(constants.DefaultPartition)
+		gomega.Ω(err).NotTo(HaveOccurred())
+		var foundYkForeign *dao.ForeignAllocationDAOInfo
+		for _, n := range *nodesDAO {
+			if n.NodeID != ykNodeName {
+				continue
+			}
+			for _, fa := range n.ForeignAllocations {
+				if fa.AllocationKey == ykPodUID {
+					foundYkForeign = fa
+					break
+				}
+			}
+		}
+		gomega.Ω(foundYkForeign).NotTo(gomega.BeNil(), "YuniKorn control-plane pod must remain in core foreign allocations")
+		gomega.Ω(foundYkForeign.Preemptable).To(gomega.BeFalse())
 	})
 
 	ginkgo.AfterEach(func() {
