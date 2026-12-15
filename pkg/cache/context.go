@@ -1040,7 +1040,7 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 					zap.String("nodeName", assumedPod.Spec.NodeName),
 					zap.Int("dynamicProvisions", len(volumes.DynamicProvisions)),
 					zap.Int("staticBindings", len(volumes.StaticBindings)))
-				if isPodNotFound(err) {
+				if isVolumeBinderPodNotFound(err) {
 					return fmt.Errorf("%w: %w", err, errPodRemoved)
 				}
 				return err
@@ -1050,8 +1050,8 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 	return nil
 }
 
-// isPodNotFound reports whether the volume binder did not find the pod. It returns a NotFound for a missing node too.
-func isPodNotFound(err error) bool {
+// isVolumeBinderPodNotFound reports whether the volume binder did not find the pod. Unlike API calls on the pod, it also returns a NotFound for a missing node.
+func isVolumeBinderPodNotFound(err error) bool {
 	var status apierrors.APIStatus
 	if !apierrors.IsNotFound(err) || !errors.As(err, &status) {
 		return false
