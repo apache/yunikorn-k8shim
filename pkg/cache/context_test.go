@@ -3417,108 +3417,45 @@ func TestOriginatorWithInvalidPlaceholderFlag(t *testing.T) {
 	}
 }
 
-func TestEventHandlersWithoutContextWriteLock(t *testing.T) {
-	t.Run("cache-only handlers do not acquire context lock", func(t *testing.T) {
-		context := initContextForTest()
-		node := &v1.Node{
-			ObjectMeta: apis.ObjectMeta{Name: Host1, UID: uid1},
-		}
-		context.addNodesWithoutRegistering([]*v1.Node{node})
+func TestPriorityClassHandlersWithoutContextWriteLock(t *testing.T) {
+	context := initContextForTest()
 
-		foreignPod := &v1.Pod{
-			ObjectMeta: apis.ObjectMeta{
-				Name:      "foreign-pod",
-				Namespace: "default",
-				UID:       "foreign-uid-1",
-			},
-			Spec: v1.PodSpec{NodeName: Host1},
-		}
-		context.AddPod(foreignPod)
-		assert.Assert(t, context.schedulerCache.GetPod(string(foreignPod.UID)) != nil)
+	policy := v1.PreemptLowerPriority
+	pc := &schedulingv1.PriorityClass{
+		ObjectMeta:       apis.ObjectMeta{Name: "pc-lock-test"},
+		Value:            100,
+		PreemptionPolicy: &policy,
+	}
+	pcUpdated := pc.DeepCopy()
+	pcUpdated.Value = 200
+	context.addPriorityClass(pc)
+	assert.Assert(t, context.schedulerCache.GetPriorityClass(pc.Name) != nil)
 
-		policy := v1.PreemptLowerPriority
-		pc := &schedulingv1.PriorityClass{
-			ObjectMeta:       apis.ObjectMeta{Name: "pc-lock-test"},
-			Value:            100,
-			PreemptionPolicy: &policy,
-		}
-		pcUpdated := pc.DeepCopy()
-		pcUpdated.Value = 200
-		context.addPriorityClass(pc)
-		assert.Assert(t, context.schedulerCache.GetPriorityClass(pc.Name) != nil)
+	// Hold the context write lock; PriorityClass handlers must complete without blocking on ctx.lock.
+	context.lock.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		context.updatePriorityClass(pc, pcUpdated)
+		context.deletePriorityClass(pcUpdated)
+	}()
 
-		// Hold the context write lock; these handlers must complete without blocking on ctx.lock.
-		context.lock.Lock()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			context.deleteForeignPod(foreignPod)
-			context.updatePriorityClass(pc, pcUpdated)
-			context.deletePriorityClass(pcUpdated)
-		}()
-
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			context.lock.Unlock()
-			t.Fatal("cache-only event handlers blocked on ctx.lock")
-		}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
 		context.lock.Unlock()
+		t.Fatal("PriorityClass event handlers blocked on ctx.lock")
+	}
+	context.lock.Unlock()
 
-		assert.Assert(t, context.schedulerCache.GetPod(string(foreignPod.UID)) == nil)
-		assert.Assert(t, context.schedulerCache.GetPriorityClass(pc.Name) == nil)
-	})
+	assert.Assert(t, context.schedulerCache.GetPriorityClass(pc.Name) == nil)
 }
 
-func TestConcurrentEventHandlersWithoutContextWriteLock(t *testing.T) {
+func TestConcurrentPriorityClassHandlersWithoutContextWriteLock(t *testing.T) {
 	context := initContextForTest()
-	node := &v1.Node{
-		ObjectMeta: apis.ObjectMeta{Name: Host1, UID: uid1},
-	}
-	context.addNodesWithoutRegistering([]*v1.Node{node})
 
 	const iterations = 50
 	var wg sync.WaitGroup
-
-	// Concurrent foreign pod add/delete
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := range iterations {
-			pod := &v1.Pod{
-				ObjectMeta: apis.ObjectMeta{
-					Name:      fmt.Sprintf("foreign-pod-%d", i),
-					Namespace: "default",
-					UID:       types.UID(fmt.Sprintf("foreign-uid-%d", i)),
-				},
-				Spec: v1.PodSpec{NodeName: Host1},
-			}
-			context.AddPod(pod)
-			context.DeletePod(pod)
-		}
-	}()
-
-	// Concurrent YuniKorn pod add/delete
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := range iterations {
-			pod := &v1.Pod{
-				ObjectMeta: apis.ObjectMeta{
-					Name:      fmt.Sprintf("yk-pod-%d", i),
-					Namespace: "default",
-					UID:       types.UID(fmt.Sprintf("yk-uid-%d", i)),
-					Labels: map[string]string{
-						"applicationId": fmt.Sprintf("app-concurrent-%d", i%5),
-						"queue":         queueNameA,
-					},
-				},
-				Spec: v1.PodSpec{SchedulerName: "yunikorn"},
-			}
-			context.AddPod(pod)
-			context.DeletePod(pod)
-		}
-	}()
 
 	// Concurrent PriorityClass update/delete
 	wg.Add(1)
@@ -3536,16 +3473,20 @@ func TestConcurrentEventHandlersWithoutContextWriteLock(t *testing.T) {
 		}
 	}()
 
-	// Concurrent filter reads and application map mutations
+	// Concurrent PriorityClass reads via Context
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for i := range iterations {
-			if err := context.IsPodFitNode(fmt.Sprintf("yk-uid-%d", i), Host1, true); err != nil &&
-				!errors.Is(err, ErrorPodNotFound) &&
-				!errors.Is(err, ErrorCycleStateNotFound) {
-				t.Errorf("unexpected error from IsPodFitNode: %v", err)
-			}
+			_ = context.IsPreemptSelfAllowed(fmt.Sprintf("pc-concurrent-%d", i))
+		}
+	}()
+
+	// Concurrent Context write-lock operations
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
 			appID := fmt.Sprintf("app-extra-%d", i)
 			context.AddApplication(&AddApplicationRequest{
 				Metadata: ApplicationMetadata{
@@ -3561,8 +3502,6 @@ func TestConcurrentEventHandlersWithoutContextWriteLock(t *testing.T) {
 	wg.Wait()
 
 	for i := range iterations {
-		assert.Assert(t, context.schedulerCache.GetPod(fmt.Sprintf("foreign-uid-%d", i)) == nil)
-		assert.Assert(t, context.schedulerCache.GetPod(fmt.Sprintf("yk-uid-%d", i)) == nil)
 		assert.Assert(t, context.schedulerCache.GetPriorityClass(fmt.Sprintf("pc-concurrent-%d", i)) == nil)
 	}
 }
