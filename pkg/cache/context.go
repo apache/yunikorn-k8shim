@@ -718,8 +718,6 @@ func (ctx *Context) addPriorityClass(obj any) {
 }
 
 func (ctx *Context) updatePriorityClass(_, newObj any) {
-	ctx.lock.Lock()
-	defer ctx.lock.Unlock()
 	if priorityClass := utils.Convert2PriorityClass(newObj); priorityClass != nil {
 		ctx.updatePriorityClassInternal(priorityClass)
 	}
@@ -730,8 +728,6 @@ func (ctx *Context) updatePriorityClassInternal(priorityClass *schedulingv1.Prio
 }
 
 func (ctx *Context) deletePriorityClass(obj any) {
-	ctx.lock.Lock()
-	defer ctx.lock.Unlock()
 	log.Log(log.ShimContext).Debug("priorityClass deleted")
 	var priorityClass *schedulingv1.PriorityClass
 	switch t := obj.(type) {

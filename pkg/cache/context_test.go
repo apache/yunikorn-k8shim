@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3415,5 +3416,94 @@ func TestOriginatorWithInvalidPlaceholderFlag(t *testing.T) {
 			assert.Assert(t, allocation != nil)
 			assert.Equal(t, allocation.Placeholder, true)
 		})
+	}
+}
+
+func TestPriorityClassHandlersWithoutContextWriteLock(t *testing.T) {
+	context := initContextForTest()
+
+	policy := v1.PreemptLowerPriority
+	pc := &schedulingv1.PriorityClass{
+		ObjectMeta:       apis.ObjectMeta{Name: "pc-lock-test"},
+		Value:            100,
+		PreemptionPolicy: &policy,
+	}
+	pcUpdated := pc.DeepCopy()
+	pcUpdated.Value = 200
+	context.addPriorityClass(pc)
+	assert.Assert(t, context.schedulerCache.GetPriorityClass(pc.Name) != nil)
+
+	// Hold the context write lock; PriorityClass handlers must complete without blocking on ctx.lock.
+	context.lock.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		context.updatePriorityClass(pc, pcUpdated)
+		context.deletePriorityClass(pcUpdated)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		context.lock.Unlock()
+		t.Fatal("PriorityClass event handlers blocked on ctx.lock")
+	}
+	context.lock.Unlock()
+
+	assert.Assert(t, context.schedulerCache.GetPriorityClass(pc.Name) == nil)
+}
+
+func TestConcurrentPriorityClassHandlersWithoutContextWriteLock(t *testing.T) {
+	context := initContextForTest()
+
+	const iterations = 50
+	var wg sync.WaitGroup
+
+	// Concurrent PriorityClass update/delete
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		policy := v1.PreemptLowerPriority
+		for i := range iterations {
+			pc := &schedulingv1.PriorityClass{
+				ObjectMeta:       apis.ObjectMeta{Name: fmt.Sprintf("pc-concurrent-%d", i)},
+				Value:            int32(i),
+				PreemptionPolicy: &policy,
+			}
+			context.updatePriorityClass(nil, pc)
+			context.deletePriorityClass(pc)
+		}
+	}()
+
+	// Concurrent PriorityClass reads via Context
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			_ = context.IsPreemptSelfAllowed(fmt.Sprintf("pc-concurrent-%d", i))
+		}
+	}()
+
+	// Concurrent Context write-lock operations
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			appID := fmt.Sprintf("app-extra-%d", i)
+			context.AddApplication(&AddApplicationRequest{
+				Metadata: ApplicationMetadata{
+					ApplicationID: appID,
+					QueueName:     queueNameA,
+					User:          "testuser",
+				},
+			})
+			context.RemoveApplication(appID)
+		}
+	}()
+
+	wg.Wait()
+
+	for i := range iterations {
+		assert.Assert(t, context.schedulerCache.GetPriorityClass(fmt.Sprintf("pc-concurrent-%d", i)) == nil)
 	}
 }
