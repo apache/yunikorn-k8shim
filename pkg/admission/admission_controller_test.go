@@ -276,16 +276,17 @@ func TestUpdateSchedulerName(t *testing.T) {
 }
 
 func TestValidateConfigMapEmpty(t *testing.T) {
-	pcCache := createPriorityClassCacheForTest()
-	nsCache := createNamespaceClassCacheForTest()
-	controller := InitAdmissionController(createConfig(), pcCache, nsCache)
+	srv := serverMock(Success)
+	defer srv.Close()
+	// both server and url pattern contains http://, so we need to delete one
+	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
 	configmap := &v1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: constants.ConfigMapName,
 		},
 		Data: make(map[string]string),
 	}
-	err := controller.validateConfigMap("yunikorn", configmap)
+	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
 	assert.NilError(t, err, "unexpected error with missing config")
 }
 
@@ -308,7 +309,7 @@ func TestValidateConfigMapValidConfig(t *testing.T) {
 	defer srv.Close()
 	// both server and url pattern contains http://, so we need to delete one
 	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap("yunikorn", configmap)
+	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
 	assert.NilError(t, err, "No error expected")
 }
 
@@ -319,7 +320,7 @@ func TestValidateConfigMapInvalidConfig(t *testing.T) {
 	defer srv.Close()
 	// both server and url pattern contains http://, so we need to delete one
 	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap(Default, configmap)
+	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
 	assert.Assert(t, err != nil, "error not found")
 	assert.Equal(t, "Invalid config", err.Error(),
 		"Other error returned than the expected one")
@@ -332,7 +333,7 @@ func TestValidateConfigMapWrongRequest(t *testing.T) {
 	defer srv.Close()
 	// the url is wrong, so the POST request will fail, and success will be assumed
 	controller := prepareController(t, srv.URL, "", "", "", "", false, true)
-	err := controller.validateConfigMap("yunikorn", configmap)
+	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
 	assert.NilError(t, err, "No error expected")
 }
 
@@ -343,7 +344,7 @@ func TestValidateConfigMapServerError(t *testing.T) {
 	defer srv.Close()
 	// both server and url pattern contains http://, so we need to delete one
 	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap("yunikorn", configmap)
+	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
 	assert.NilError(t, err, "No error expected")
 }
 
@@ -358,8 +359,19 @@ func TestValidateConfigMapValidConfigWithChecksum(t *testing.T) {
 	defer srv.Close()
 	// both server and url pattern contains http://, so we need to delete one
 	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap("yunikorn", configmap)
+	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
 	assert.NilError(t, err, "No error expected with checksum fields in response")
+}
+
+// Test that a configmap outside the scheduler namespace is not sent to the scheduler.
+func TestValidateConfigMapOtherNamespace(t *testing.T) {
+	configmap := prepareConfigMap(ConfigData)
+	srv := serverMock(Failure)
+	defer srv.Close()
+	// both server and url pattern contains http://, so we need to delete one
+	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
+	err := controller.validateConfigMap("other", configmap)
+	assert.NilError(t, err, "configmap outside the scheduler namespace must not be validated")
 }
 
 // Test for the checksum fields returned by the scheduler validate-conf response
