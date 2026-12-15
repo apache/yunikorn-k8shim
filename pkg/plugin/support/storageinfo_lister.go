@@ -29,13 +29,13 @@ type storageInfoListerImpl struct {
 }
 
 func (s storageInfoListerImpl) IsPVCUsedByPods(key string) bool {
-	return s.cache.IsPVCUsedByPods(key)
+	return s.cache.GetSnapshot().IsPVCUsedByPods(key)
 }
 
 var _ fwk.StorageInfoLister = &storageInfoListerImpl{}
 
-// NewStorageInfoLister returns a new StorageInfoLister which references the scheduler cache. The returned lister is
-// not safe for access without acquiring the scheduler cache read lock first.
+// NewStorageInfoLister returns a new StorageInfoLister which reads from the scheduler cache's
+// immutable CacheSnapshot without requiring callers to hold the scheduler cache lock.
 func NewStorageInfoLister(cache *external.SchedulerCache) fwk.StorageInfoLister {
 	sl := &storageInfoListerImpl{
 		cache: cache,
