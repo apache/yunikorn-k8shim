@@ -21,8 +21,8 @@ module github.com/apache/yunikorn-k8shim
 go 1.27
 
 require (
-	github.com/apache/yunikorn-core v0.0.0-20261210081321-f6b0d4f28f31
-	github.com/apache/yunikorn-scheduler-interface v0.0.0-20261210040725-dff9779773e5
+	github.com/apache/yunikorn-core v1.11.0-0
+	github.com/apache/yunikorn-scheduler-interface v1.11.0-0
 	github.com/google/go-cmp v0.7.0
 	github.com/looplab/fsm v1.0.4
 	github.com/onsi/ginkgo/v2 v2.36.0
