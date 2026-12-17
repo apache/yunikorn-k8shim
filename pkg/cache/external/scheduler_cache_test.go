@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/plugin/predicates"
@@ -345,7 +344,7 @@ func TestGetNodesInfoPodsWithAffinity(t *testing.T) {
 			},
 			NodeName: host1,
 		},
-	}, true)
+	})
 	nodesInfo := cache.GetNodesInfoPodsWithAffinity()
 	expectHost(t, host1, nodesInfo)
 
@@ -377,7 +376,7 @@ func TestGetNodesInfoPodsWithAffinity(t *testing.T) {
 			},
 			NodeName: host2,
 		},
-	}, true)
+	})
 	assert.Assert(t, cache.nodesInfoPodsWithAffinity.Load() == nil, "nodesInfo list was not invalidated")
 	nodesInfo = cache.GetNodesInfoPodsWithAffinity()
 	expectHost1AndHost2(t, nodesInfo)
@@ -421,7 +420,7 @@ func TestGetNodesInfoPodsWithAffinity(t *testing.T) {
 			NodeName: host1,
 		},
 	}
-	cache.AssumePod(pod2, true)
+	cache.AssumePod(pod2)
 	assert.Assert(t, cache.nodesInfoPodsWithAffinity.Load() != nil, "adding another affinity pod to a node already in the list must not invalidate it")
 	nodesInfo = cache.GetNodesInfoPodsWithAffinity()
 	expectHost(t, host1, nodesInfo)
@@ -445,7 +444,7 @@ func TestGetNodesInfoPodsWithAffinity(t *testing.T) {
 	}
 	nodesInfo = cache.GetNodesInfoPodsWithAffinity()
 	expectHost(t, host1, nodesInfo)
-	cache.assumePod(pod3, true)
+	cache.assumePod(pod3)
 	cache.updatePod(pod3)
 	assert.Assert(t, cache.nodesInfoPodsWithAffinity.Load() != nil, "node list was invalidated")
 
@@ -468,7 +467,7 @@ func TestGetNodesInfoPodsWithAffinity(t *testing.T) {
 	}
 	nodesInfo = cache.GetNodesInfoPodsWithAffinity()
 	expectHost(t, host1, nodesInfo)
-	cache.assumePod(pod4, true)
+	cache.assumePod(pod4)
 	cache.updatePod(pod4)
 	assert.Assert(t, cache.nodesInfoPodsWithAffinity.Load() != nil, "adding an affinity pod to a node already in the list must not invalidate it")
 }
@@ -506,7 +505,7 @@ func TestGetNodesInfoPodsWithReqAntiAffinity(t *testing.T) {
 			},
 			NodeName: host1,
 		},
-	}, true)
+	})
 	nodesInfo := cache.GetNodesInfoPodsWithReqAntiAffinity()
 	expectHost(t, host1, nodesInfo)
 
@@ -540,7 +539,7 @@ func TestGetNodesInfoPodsWithReqAntiAffinity(t *testing.T) {
 			},
 			NodeName: host2,
 		},
-	}, true)
+	})
 	assert.Assert(t, cache.nodesInfoPodsWithReqAntiAffinity.Load() == nil, "nodesInfo list was not invalidated")
 	nodesInfo = cache.GetNodesInfoPodsWithReqAntiAffinity()
 	expectHost1AndHost2(t, nodesInfo)
@@ -586,7 +585,7 @@ func TestGetNodesInfoPodsWithReqAntiAffinity(t *testing.T) {
 			NodeName: host1,
 		},
 	}
-	cache.AssumePod(pod2, true)
+	cache.AssumePod(pod2)
 	assert.Assert(t, cache.nodesInfoPodsWithReqAntiAffinity.Load() != nil, "adding another anti-affinity pod to a node already in the list must not invalidate it")
 	nodesInfo = cache.GetNodesInfoPodsWithReqAntiAffinity()
 	expectHost(t, host1, nodesInfo)
@@ -610,7 +609,7 @@ func TestGetNodesInfoPodsWithReqAntiAffinity(t *testing.T) {
 	}
 	nodesInfo = cache.GetNodesInfoPodsWithReqAntiAffinity()
 	expectHost(t, host1, nodesInfo)
-	cache.assumePod(pod3, true)
+	cache.assumePod(pod3)
 	cache.updatePod(pod3)
 	assert.Assert(t, cache.nodesInfoPodsWithReqAntiAffinity.Load() != nil, "node list was invalidated")
 
@@ -635,7 +634,7 @@ func TestGetNodesInfoPodsWithReqAntiAffinity(t *testing.T) {
 	}
 	nodesInfo = cache.GetNodesInfoPodsWithReqAntiAffinity()
 	expectHost(t, host1, nodesInfo)
-	cache.assumePod(pod4, true)
+	cache.assumePod(pod4)
 	cache.updatePod(pod4)
 	assert.Assert(t, cache.nodesInfoPodsWithReqAntiAffinity.Load() != nil, "adding an anti-affinity pod to a node already in the list must not invalidate it")
 }
@@ -671,12 +670,12 @@ func TestAffinityListInvalidationBoundaries(t *testing.T) {
 	assert.Assert(t, cache.nodesInfoPodsWithAffinity.Load() != nil)
 
 	// first affinity pod: the node joins the list, so it must be invalidated
-	cache.AssumePod(podA, true)
+	cache.AssumePod(podA)
 	assert.Assert(t, cache.nodesInfoPodsWithAffinity.Load() == nil, "first affinity pod on a node must invalidate the list")
 	cache.GetNodesInfoPodsWithAffinity()
 
 	// second affinity pod on the same node: membership unchanged
-	cache.AssumePod(podB, true)
+	cache.AssumePod(podB)
 	assert.Assert(t, cache.nodesInfoPodsWithAffinity.Load() != nil, "second affinity pod must not invalidate the list")
 
 	// removing a non-last affinity pod: membership unchanged
@@ -715,11 +714,11 @@ func TestReqAntiAffinityListInvalidationBoundaries(t *testing.T) {
 	cache.GetNodesInfoPodsWithReqAntiAffinity()
 	assert.Assert(t, cache.nodesInfoPodsWithReqAntiAffinity.Load() != nil)
 
-	cache.AssumePod(podA, true)
+	cache.AssumePod(podA)
 	assert.Assert(t, cache.nodesInfoPodsWithReqAntiAffinity.Load() == nil, "first anti-affinity pod on a node must invalidate the list")
 	cache.GetNodesInfoPodsWithReqAntiAffinity()
 
-	cache.AssumePod(podB, true)
+	cache.AssumePod(podB)
 	assert.Assert(t, cache.nodesInfoPodsWithReqAntiAffinity.Load() != nil, "second anti-affinity pod must not invalidate the list")
 
 	cache.RemovePod(podB)
@@ -746,11 +745,11 @@ func TestReqNonHostScopedAntiAffinityListInvalidationBoundaries(t *testing.T) {
 	cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity()
 	assert.Assert(t, cache.nodesInfoPodsWithRequiredNonHostScopedAntiAffinity.Load() != nil)
 
-	cache.AssumePod(podA, true)
+	cache.AssumePod(podA)
 	assert.Assert(t, cache.nodesInfoPodsWithRequiredNonHostScopedAntiAffinity.Load() == nil, "first non host scoped anti-affinity pod on a node must invalidate the list")
 	cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity()
 
-	cache.AssumePod(podB, true)
+	cache.AssumePod(podB)
 	assert.Assert(t, cache.nodesInfoPodsWithRequiredNonHostScopedAntiAffinity.Load() != nil, "second non host scoped anti-affinity pod must not invalidate the list")
 
 	cache.RemovePod(podB)
@@ -786,7 +785,7 @@ func TestGetNodesInfoConcurrentPopulation(t *testing.T) {
 			},
 			NodeName: host1,
 		},
-	}, true)
+	})
 	node2 := &v1.Node{
 		ObjectMeta: apis.ObjectMeta{
 			Name:      host2,
@@ -874,7 +873,7 @@ func TestGetNodesInfoPodsWithReqNonHostScopedAntiAffinity(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			cache.UpdateNode(test.node)
-			cache.AssumePod(test.pod, true)
+			cache.AssumePod(test.pod)
 			assertNodes(t, cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity(), test.expectedNodeInfo)
 		})
 	}
@@ -1031,7 +1030,7 @@ func TestUpdatePod(t *testing.T) {
 	// assumed pod should still be assumed if node changes
 	pod1.Spec.NodeName = node1.Name
 	cache.UpdatePod(pod1)
-	cache.AssumePod(pod1, true)
+	cache.AssumePod(pod1)
 	assert.Check(t, cache.isAssumedPod(podUID1), "pod is not assumed")
 	pod1Copy = pod1.DeepCopy()
 	pod1Copy.Spec.NodeName = node2.Name
@@ -1064,7 +1063,7 @@ func TestUpdateAssumedPod(t *testing.T) {
 
 	assumedPod := pod.DeepCopy()
 	assumedPod.Spec.NodeName = host1
-	cache.AssumePod(assumedPod, true)
+	cache.AssumePod(assumedPod)
 	assert.Check(t, cache.IsAssumedPod(podUID1), "pod is not assumed")
 
 	// the pod is not assigned in the cluster yet, the assumed assignment must survive the update
@@ -1090,7 +1089,7 @@ func TestForgetPod(t *testing.T) {
 
 	assumedPod := pod.DeepCopy()
 	assumedPod.Spec.NodeName = host1
-	cache.AssumePod(assumedPod, true)
+	cache.AssumePod(assumedPod)
 	assert.Check(t, cache.IsAssumedPod(podUID1), "pod is not assumed")
 	assert.Equal(t, cache.GetPod(podUID1).Spec.NodeName, host1, "assumed pod is not assigned to the node")
 	// nolint:staticcheck
@@ -1250,12 +1249,12 @@ func TestRemovePod(t *testing.T) {
 	nonHostScopedPodNode := newTestNode(host2, "default", nodeUID2)
 	cache.UpdateNode(nonHostScopedPodNode)
 	nonHostScopedPod := newTestPodWithAntiAffinity(podName1, host2, podUID1, v1.LabelTopologyRegion)
-	cache.AssumePod(nonHostScopedPod, true)
+	cache.AssumePod(nonHostScopedPod)
 	assert.Check(t, len(cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity()) == 1, "wrong pod count after add of pod1")
 
 	// Host scoped pod should not make it to the cache and does not reset the cache at all
 	hostScopedPodNode := newTestPodWithAntiAffinity(podName3, host2, podUID3, v1.LabelHostname)
-	cache.AssumePod(hostScopedPodNode, true)
+	cache.AssumePod(hostScopedPodNode)
 	assert.Check(t, cache.nodesInfoPodsWithRequiredNonHostScopedAntiAffinity.Load() != nil, "wrong pod count after add of pod1")
 
 	cache.RemovePod(nonHostScopedPod)
@@ -1263,7 +1262,7 @@ func TestRemovePod(t *testing.T) {
 
 	// Host scoped pod should not make it to the cache
 	hostScopedPodNode1 := newTestPodWithAntiAffinity(podName1, host2, podUID1, v1.LabelHostname)
-	cache.AssumePod(hostScopedPodNode1, true)
+	cache.AssumePod(hostScopedPodNode1)
 	assert.Check(t, len(cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity()) == 0, "wrong pod count after add of pod1")
 }
 
@@ -1562,7 +1561,7 @@ func TestRemoveNodeWithAssumedPod(t *testing.T) {
 
 	assumedPod := pod.DeepCopy()
 	assumedPod.Spec.NodeName = host1
-	cache.AssumePod(assumedPod, true)
+	cache.AssumePod(assumedPod)
 	assert.Check(t, cache.IsAssumedPod(podUID1), "pod is not assumed")
 
 	// the node is removed before the bind completed: the assignment must be reverted
@@ -1584,7 +1583,7 @@ func TestRemoveNodeWithAssumedPod(t *testing.T) {
 	nonHostScopedPodNode := newTestNode(host2, "default", nodeUID2)
 	cache.UpdateNode(nonHostScopedPodNode)
 	nonHostScopedPod := newTestPodWithAntiAffinity(podName1, host2, podUID1, v1.LabelTopologyRegion)
-	cache.AssumePod(nonHostScopedPod, true)
+	cache.AssumePod(nonHostScopedPod)
 	assert.Check(t, len(cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity()) == 1, "wrong pod count after add of pod1")
 	cache.RemoveNode(nonHostScopedPodNode)
 	assert.Check(t, len(cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity()) == 0, "wrong pod count after add of pod1")
@@ -1629,15 +1628,4 @@ func assertNodes(t *testing.T, got []fwk.NodeInfo, expected []fwk.NodeInfo) {
 		}
 	}
 	assert.Equal(t, len(expected), matchedNodeCount)
-}
-
-func TestStoreAndDeletePodVolumes(t *testing.T) {
-	cache := NewSchedulerCache(client.NewMockedAPIProvider(false).GetAPIs())
-	pod := &v1.Pod{ObjectMeta: apis.ObjectMeta{Name: "pod-1", UID: "uid-1"}}
-	podVolumes := &volumebinding.PodVolumes{}
-	cache.UpdatePod(pod)
-	cache.StorePodVolumes(string(pod.UID), podVolumes)
-	cache.RemovePod(pod)
-	assert.Equal(t, cache.DeletePodVolumes(string(pod.UID)), podVolumes, "removing the pod should not drop the volumes")
-	assert.Assert(t, cache.DeletePodVolumes(string(pod.UID)) == nil, "volumes should be deleted")
 }

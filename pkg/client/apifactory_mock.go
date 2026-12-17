@@ -34,7 +34,6 @@ import (
 	resourcelister "k8s.io/client-go/listers/resource/v1"
 	storagev1 "k8s.io/client-go/listers/storage/v1"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 
 	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/locking"
@@ -78,7 +77,6 @@ func NewMockedAPIProvider(showError bool) *MockedAPIProvider {
 			PVInformer:             NewMockedPersistentVolumeInformer(),
 			PVCInformer:            NewMockedPersistentVolumeClaimInformer(),
 			StorageClassInformer:   NewMockedStorageClassInformer(),
-			VolumeBinder:           test.NewVolumeBinderMock(),
 			NamespaceInformer:      test.NewMockNamespaceInformer(false),
 			PriorityClassInformer:  test.NewMockPriorityClassInformer(),
 			CSINodeInformer:        NewMockedCSINodeInformer(),
@@ -604,10 +602,6 @@ func NewMockedStatefulSetInformer() *MockedStatefulSetInformer {
 	return &MockedStatefulSetInformer{
 		informer: &test.SharedInformerMock{},
 	}
-}
-
-func (m *MockedAPIProvider) SetVolumeBinder(binder volumebinding.SchedulerVolumeBinder) {
-	m.clients.VolumeBinder = binder
 }
 
 type MockedResourceClaimsInformer struct {
