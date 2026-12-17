@@ -22,7 +22,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"slices"
+	"time"
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
@@ -54,6 +57,8 @@ type PredicateManager interface {
 	// PreemptionPredicates checks if a pod can be scheduled on the node by preempting victims.
 	// Returns the victim index that allows the pod to fit, or -1 if none.
 	PreemptionFilter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, victims []*v1.Pod, startIndex int) (index int, filterErrors map[string]int32)
+	// PrepareReserve runs the PreFilter and Filter of the Reserve plugins for the node, and returns the cycle state for Reserve.
+	PrepareReserve(pod *v1.Pod, node *framework.NodeInfo) (*framework.CycleState, error)
 	// Reserve Binding cycle - Reserve the node
 	Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error
 	// PreBind Binding cycle - PreBind the node
@@ -64,6 +69,24 @@ type PredicateManager interface {
 
 var _ PredicateManager = &predicateManagerImpl{}
 
+// PluginError is the error of a plugin. Plugin is empty if no single plugin failed.
+type PluginError struct {
+	Plugin  string
+	Message string
+}
+
+func (e *PluginError) Error() string {
+	return e.Message
+}
+
+// FailedPlugin returns the plugin that err comes from, or an empty string.
+func FailedPlugin(err error) string {
+	if pluginErr, ok := errors.AsType[*PluginError](err); ok {
+		return pluginErr.Plugin
+	}
+	return ""
+}
+
 var configDecoder = scheme.Codecs.UniversalDecoder()
 
 type predicateManagerImpl struct {
@@ -72,6 +95,8 @@ type predicateManagerImpl struct {
 	reservationFilters    *[]fwk.FilterPlugin
 	allocationFilters     *[]fwk.FilterPlugin
 	reservePlugins        *[]fwk.ReservePlugin
+	reservePreFilters     *[]fwk.PreFilterPlugin // PreFilter of the Reserve plugins
+	reserveFilters        *[]fwk.FilterPlugin    // Filter of the Reserve plugins
 	preBindPlugins        *[]fwk.PreBindPlugin
 	klogger               klog.Logger
 	sharedLister          fwk.SharedLister
@@ -120,13 +145,31 @@ func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.Nod
 	return -1, pluginErrors
 }
 
+// PrepareReserve builds a new cycle state for every Reserve. The core allocates a pod on its required node, or on the
+// node of a placeholder it replaces, without the allocation predicates, so the stored cycle state can miss the node.
+func (p *predicateManagerImpl) PrepareReserve(pod *v1.Pod, node *framework.NodeInfo) (*framework.CycleState, error) {
+	ctx := context.Background()
+	cycleState := framework.NewCycleState()
+	status, feasibleNodes := p.runPreFilterPlugins(ctx, cycleState, *p.reservePreFilters, pod)
+	if !status.IsSuccess() {
+		return nil, &PluginError{Plugin: status.Plugin(), Message: status.Message()}
+	}
+	if _, ok := feasibleNodes[node.Node().Name]; len(feasibleNodes) > 0 && !ok {
+		return nil, fmt.Errorf("node %s is not feasible for the pod", node.Node().Name)
+	}
+	if status = p.runFilterPlugins(ctx, *p.reserveFilters, cycleState, pod, node); !status.IsSuccess() {
+		return nil, &PluginError{Plugin: status.Plugin(), Message: status.Message()}
+	}
+	return cycleState, nil
+}
+
 func (p *predicateManagerImpl) Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error {
 	reservePl := *p.reservePlugins
 	for _, pl := range reservePl {
 		plugin := pl.Name()
 		status := pl.Reserve(context.Background(), cycleState, pod, nodeName)
 		if !status.IsSuccess() {
-			err := errors.New(status.Message())
+			err := &PluginError{Plugin: plugin, Message: status.Message()}
 			log.Log(log.ShimPredicates).Error("failed running reserve plugin",
 				zap.String("pluginName", plugin),
 				zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
@@ -143,7 +186,7 @@ func (p *predicateManagerImpl) PreBind(pod *v1.Pod, cycleState *framework.CycleS
 		plugin := pl.Name()
 		status := pl.PreBind(context.Background(), cycleState, pod, nodeName)
 		if !status.IsSuccess() {
-			err := errors.New(status.Message())
+			err := &PluginError{Plugin: plugin, Message: status.Message()}
 			log.Log(log.ShimPredicates).Error("failed running preBind plugin",
 				zap.String("pluginName", plugin),
 				zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
@@ -155,8 +198,8 @@ func (p *predicateManagerImpl) PreBind(pod *v1.Pod, cycleState *framework.CycleS
 }
 
 func (p *predicateManagerImpl) Unreserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) {
-	reservePl := *p.reservePlugins
-	for _, pl := range reservePl {
+	// reverse order of Reserve, as in the scheduler framework
+	for _, pl := range slices.Backward(*p.reservePlugins) {
 		pl.Unreserve(context.Background(), cycleState, pod, nodeName)
 	}
 }
@@ -231,7 +274,7 @@ func (p *predicateManagerImpl) runPreFilterPlugins(ctx context.Context, cycleSta
 			continue
 		}
 		if status.IsRejected() {
-			return status, map[string]*si.Empty{}
+			return status.WithPlugin(plugin), map[string]*si.Empty{}
 		}
 		if !status.IsSuccess() {
 			err := errors.New(status.Message())
@@ -239,7 +282,7 @@ func (p *predicateManagerImpl) runPreFilterPlugins(ctx context.Context, cycleSta
 				zap.String("pluginName", plugin),
 				zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
 				zap.Error(err))
-			return fwk.AsStatus(fmt.Errorf("PreFilter plugin %q failed", plugin)), map[string]*si.Empty{}
+			return fwk.AsStatus(fmt.Errorf("PreFilter plugin %q failed", plugin)).WithPlugin(plugin), map[string]*si.Empty{}
 		}
 		mergedPreFilterResults = mergedPreFilterResults.Merge(nodes)
 	}
@@ -287,10 +330,9 @@ func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []f
 					zap.String("pluginName", plugin),
 					zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
 					zap.String("message", status.Message()))
-				status = fwk.NewStatus(fwk.Error, fmt.Sprintf("Filter plugin %q failed", plugin))
-				return status
+				return fwk.NewStatus(fwk.Error, fmt.Sprintf("Filter plugin %q failed", plugin)).WithPlugin(plugin)
 			}
-			return status
+			return status.WithPlugin(plugin)
 		}
 	}
 	return fwk.NewStatus(fwk.Success)
@@ -367,8 +409,10 @@ func NewPredicateManager(handle fwk.Handle, registry fwruntime.Registry, config 
 
 	var allocationFilters map[string]bool
 	var allocationPreFilters map[string]bool
-	var rp map[string]bool
-	var pbp map[string]bool
+	// Reserve, PreBind and Unreserve are called lock free: these plugins must not read the cache there
+	rp := map[string]bool{
+		names.VolumeBinding: true,
+	}
 	s := reflect.ValueOf(handle.SharedDRAManager())
 	if s.Kind() == reflect.Pointer {
 		if !s.IsNil() {
@@ -376,11 +420,7 @@ func NewPredicateManager(handle fwk.Handle, registry fwruntime.Registry, config 
 				"*": true,
 			}
 			allocationFilters = allocationPreFilters
-			// called lock free: these plugins must not read the cache
-			rp = map[string]bool{
-				names.DynamicResources: true,
-			}
-			pbp = rp
+			rp[names.DynamicResources] = true
 		} else {
 			// Exclude DRA Plugin alone
 			allocationPreFilters = map[string]bool{
@@ -402,7 +442,7 @@ func NewPredicateManager(handle fwk.Handle, registry fwruntime.Registry, config 
 			allocationFilters = allocationPreFilters
 		}
 	}
-	return newPredicateManagerInternal(handle, registry, config, reservationPreFilters, allocationPreFilters, reservationFilters, allocationFilters, rp, pbp)
+	return newPredicateManagerInternal(handle, registry, config, reservationPreFilters, allocationPreFilters, reservationFilters, allocationFilters, rp, rp)
 }
 
 func newPredicateManagerInternal(
@@ -425,7 +465,7 @@ func newPredicateManagerInternal(
 
 	// As of SchedulerConfiguration v1, all plugins implement MultiPoint, therefore we need to instantiate each one and
 	// check to see what interfaces it implements dynamically
-	createPlugins(handle, registry, &registeredPlugins.MultiPoint, &createdPlugins)
+	createPlugins(handle, registry, &registeredPlugins.MultiPoint, profile.PluginConfig, &createdPlugins)
 
 	resPre := make([]fwk.Plugin, 0)
 	allocPre := make([]fwk.Plugin, 0)
@@ -433,6 +473,8 @@ func newPredicateManagerInternal(
 	allocFilt := make([]fwk.Plugin, 0)
 
 	reserve := make([]fwk.Plugin, 0)
+	reservePre := make([]fwk.Plugin, 0)
+	reserveFilt := make([]fwk.Plugin, 0)
 	preBind := make([]fwk.Plugin, 0)
 
 	addPlugins("PreFilter", createdPlugins, &resPre, reservationPreFilters)
@@ -440,6 +482,8 @@ func newPredicateManagerInternal(
 	addPlugins("Filter", createdPlugins, &resFilt, reservationFilters)
 	addPlugins("Filter", createdPlugins, &allocFilt, allocationFilters)
 	addPlugins("Reserve", createdPlugins, &reserve, reservePluginsMap)
+	addPlugins("PreFilter", createdPlugins, &reservePre, reservePluginsMap)
+	addPlugins("Filter", createdPlugins, &reserveFilt, reservePluginsMap)
 	addPlugins("PreBind", createdPlugins, &preBind, preBindPluginsMap)
 
 	pm := &predicateManagerImpl{
@@ -448,6 +492,8 @@ func newPredicateManagerInternal(
 		reservationFilters:    filterPlugins(resFilt),
 		allocationFilters:     filterPlugins(allocFilt),
 		reservePlugins:        reservePlugins(reserve),
+		reservePreFilters:     preFilterPlugins(reservePre),
+		reserveFilters:        filterPlugins(reserveFilt),
 		preBindPlugins:        preBindPlugins(preBind),
 		klogger:               klog.NewKlogr(),
 		sharedLister:          handle.SnapshotSharedLister(),
@@ -523,6 +569,18 @@ func DefaultConfig() (*apiConfig.KubeSchedulerConfiguration, error) {
 	return &cfg, nil
 }
 
+// SetVolumeBindTimeout sets how long the VolumeBinding PreBind waits for the volumes, rounded up to a second.
+// A negative timeout becomes zero, which the plugin accepts.
+func SetVolumeBindTimeout(config *apiConfig.KubeSchedulerConfiguration, timeout time.Duration) {
+	for _, profile := range config.Profiles {
+		for _, pc := range profile.PluginConfig {
+			if args, ok := pc.Args.(*apiConfig.VolumeBindingArgs); ok {
+				args.BindTimeoutSeconds = max(0, int64(math.Ceil(timeout.Seconds())))
+			}
+		}
+	}
+}
+
 func removePlugin(config *apiConfig.KubeSchedulerConfiguration, name string) {
 	for _, profile := range config.Profiles {
 		enabled := make([]apiConfig.Plugin, 0)
@@ -555,8 +613,11 @@ func addPlugins(phase string, createdPlugins []fwk.Plugin, pluginList *[]fwk.Plu
 	}
 }
 
-func createPlugins(handle fwk.Handle, registry fwruntime.Registry, plugins *apiConfig.PluginSet, createdPlugins *[]fwk.Plugin) {
+func createPlugins(handle fwk.Handle, registry fwruntime.Registry, plugins *apiConfig.PluginSet, profileConfig []apiConfig.PluginConfig, createdPlugins *[]fwk.Plugin) {
 	pluginConfig := make(map[string]runtime.Object)
+	for _, pc := range profileConfig {
+		pluginConfig[pc.Name] = pc.Args
+	}
 
 	for _, p := range plugins.Enabled {
 		cfg, err := getPluginArgsOrDefault(pluginConfig, p.Name)

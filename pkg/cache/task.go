@@ -21,6 +21,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 
 	"github.com/apache/yunikorn-k8shim/pkg/common"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
@@ -39,11 +41,12 @@ import (
 	"github.com/apache/yunikorn-k8shim/pkg/dispatcher"
 	"github.com/apache/yunikorn-k8shim/pkg/locking"
 	"github.com/apache/yunikorn-k8shim/pkg/log"
+	"github.com/apache/yunikorn-k8shim/pkg/plugin/predicates"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
 
-// retryBackoff controls the retry schedule for binding pod volumes and binding the
-// pod to a node. Declared as a package variable so tests can shorten it.
+// retryBackoff controls the retry schedule for binding the pod to a node.
+// Declared as a package variable so tests can shorten it.
 var retryBackoff = wait.Backoff{
 	Steps:    8, // total time is 1 + 2 + 4 + 8 + 16 + 30 + 30 + 30 = 121 seconds
 	Duration: time.Second,
@@ -74,14 +77,13 @@ type Task struct {
 	schedulingState TaskSchedulingState
 	resource        *si.Resource
 	pod             *v1.Pod
-	draReservation  *draReservation
+	reservation     *reservation
 
 	lock *locking.RWMutex
 }
 
-// draReservation is a DRA Reserve waiting for its bind. It keeps its own reference to the cycle state, as the
-// cache drops it when the pod is removed and Unreserve still needs it.
-type draReservation struct {
+// reservation is a Reserve waiting for its bind, with the cycle state that PreBind and Unreserve need.
+type reservation struct {
 	cycleState *framework.CycleState
 	nodeName   string
 }
@@ -371,7 +373,7 @@ func (task *Task) postTaskPending() {
 // This routine binds the pod to the allocated node.
 // It calls K8s api to bind a pod to the assigned node, this may need some time,
 // so we do a delay binding, background process, to avoid blocking main process.
-// Volume binding and pod binding are retried with a backoff; if they ultimately fail
+// PreBind binds the volumes and devices first, then the pod bind is retried with a backoff. If either fails
 // the allocation is rolled back to a pending ask so the core can re-schedule the task
 // on a different node. On success we move the task to the next state BOUND.
 func (task *Task) postTaskAllocated() {
@@ -381,11 +383,11 @@ func (task *Task) postTaskAllocated() {
 	alias := task.alias
 	nodeName := task.nodeName
 	allocationKey := task.allocationKey
-	// the bind takes over the DRA reservation kept by UpdateAllocation
+	// the bind takes over the reservation kept by UpdateAllocation
 	var cycleState *framework.CycleState
-	if task.draReservation != nil {
-		cycleState = task.draReservation.cycleState
-		task.draReservation = nil
+	if task.reservation != nil {
+		cycleState = task.reservation.cycleState
+		task.reservation = nil
 	}
 
 	go func(pod *v1.Pod, alias, nodeName, allocationKey string, cycleState *framework.CycleState) {
@@ -397,49 +399,18 @@ func (task *Task) postTaskAllocated() {
 		// delete the cycle state
 		defer task.context.schedulerCache.DeleteCycleState(pod)
 
-		// Perform DRA Bindings
-		hasDRABindings := false
-		if len(pod.Spec.ResourceClaims) > 0 {
-			log.Log(log.ShimCacheTask).Debug("dra bindings",
+		if needsReserve(pod) {
+			log.Log(log.ShimCacheTask).Debug("prebind",
 				zap.String("podName", pod.Name),
 				zap.String("podUID", string(pod.UID)),
 				zap.String("node", nodeName))
 			// without a Reserve kept by UpdateAllocation the bind fails and the pod is scheduled again
-			if cycleState == nil || !task.context.preBind(string(pod.UID), nodeName) {
+			if err := task.context.preBind(string(pod.UID), cycleState, nodeName); err != nil {
 				// release task lock before calling rescheduleOnBindFailure to avoid deadlock
 				task.lock.Unlock()
-				task.rescheduleOnBindFailure(allocationKey, nodeName, cycleState, "PodDRABindFailure",
-					fmt.Sprintf("Failed to bind dra for %s on node %s, it will be retried", alias, nodeName))
-				return
-			}
-			hasDRABindings = true
-		}
-
-		if len(pod.Spec.Volumes) > 0 {
-			// before binding pod to node, first bind volumes to pod
-			log.Log(log.ShimCacheTask).Debug("bind pod volumes",
-				zap.String("podName", pod.Name),
-				zap.String("podUID", string(pod.UID)))
-			if err := retry.OnError(retryBackoff, func(err error) bool {
-				if strings.HasPrefix(err.Error(), "binding volumes:") {
-					log.Log(log.ShimCacheTask).Warn("bind volumes to pod failed due to volume binding error, stopping retries",
-						zap.String("taskID", task.taskID), zap.Error(err))
-					return false
-				}
-				log.Log(log.ShimCacheTask).Error("bind volumes to pod failed, retrying",
-					zap.String("taskID", task.taskID), zap.Error(err))
-				return true
-			}, func() error {
-				return task.context.bindPodVolumes(pod)
-			}); err != nil {
-				log.Log(log.ShimCacheTask).Error("bind volumes to pod failed after retries",
-					zap.String("taskID", task.taskID),
-					zap.Bool("hasDRABindings", hasDRABindings),
-					zap.Error(err))
-				// release task lock before calling rescheduleOnBindFailure to avoid deadlock
-				task.lock.Unlock()
-				task.rescheduleOnBindFailure(allocationKey, nodeName, cycleState, "PodVolumesBindFailure",
-					fmt.Sprintf("Failed to bind volumes for %s on node %s, it will be retried", alias, nodeName))
+				reason, msg := bindFailure(pod, err)
+				task.rescheduleOnBindFailure(allocationKey, nodeName, cycleState, reason,
+					fmt.Sprintf("Failed to bind %s for %s on node %s, it will be retried", msg, alias, nodeName))
 				return
 			}
 		}
@@ -698,26 +669,51 @@ func (task *Task) setAllocationKey(allocationKey string) {
 	task.allocationKey = allocationKey
 }
 
-// reserveDRA runs the DRA Reserve and keeps the cycle state for the bind. A task that left Scheduling is skipped.
-// A failed Reserve returns false and the cycle state to Unreserve, nil if the plugins did not run.
+// reserve runs the Reserve plugins and keeps the cycle state for the bind. A task that left Scheduling is skipped.
+// A failed Reserve returns its error and the cycle state to Unreserve, nil if the plugins did not run.
 // Must be called without holding the task lock.
-func (task *Task) reserveDRA(nodeName string) (*framework.CycleState, bool) {
+func (task *Task) reserve(nodeName string) (*framework.CycleState, error) {
 	task.lock.Lock()
 	defer task.lock.Unlock()
 	if task.sm.Current() != TaskStates().Scheduling {
-		return nil, true
+		return nil, nil
 	}
-	cycleState, ok := task.context.reserve(string(task.pod.UID), nodeName)
-	if ok {
-		task.draReservation = &draReservation{cycleState: cycleState, nodeName: nodeName}
+	cycleState, err := task.context.reserve(string(task.pod.UID), nodeName)
+	if err == nil {
+		task.reservation = &reservation{cycleState: cycleState, nodeName: nodeName}
 	}
-	return cycleState, ok
+	return cycleState, err
 }
 
-// rollbackOnReserveFailure rolls back an allocation whose DRA Reserve failed in UpdateAllocation. The task state
+// needsReserve reports whether the pod has a resource claim or a volume claim, which the Reserve plugins handle.
+func needsReserve(pod *v1.Pod) bool {
+	if len(pod.Spec.ResourceClaims) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(pod.Spec.Volumes, func(vol v1.Volume) bool {
+		return vol.PersistentVolumeClaim != nil || vol.Ephemeral != nil
+	})
+}
+
+// bindFailure returns the event reason and what could not be bound after err. The plugin that failed decides, or else
+// the claims of the pod.
+func bindFailure(pod *v1.Pod, err error) (string, string) {
+	switch predicates.FailedPlugin(err) {
+	case names.VolumeBinding:
+		return "PodVolumesBindFailure", "volumes"
+	case names.DynamicResources:
+		return "PodDRABindFailure", "dra"
+	}
+	if len(pod.Spec.ResourceClaims) > 0 {
+		return "PodDRABindFailure", "dra"
+	}
+	return "PodVolumesBindFailure", "volumes"
+}
+
+// rollbackOnReserveFailure rolls back an allocation whose Reserve failed in UpdateAllocation. The task state
 // is left alone: the task never left Scheduling for this allocation, and may have completed since.
 // Must be called without holding the task lock.
-func (task *Task) rollbackOnReserveFailure(allocationKey, nodeID string, cycleState *framework.CycleState) {
+func (task *Task) rollbackOnReserveFailure(allocationKey, nodeID string, cycleState *framework.CycleState, err error) {
 	task.lock.Lock()
 	alias := task.alias
 	podCopy, appID, partition := task.clearAllocation()
@@ -728,21 +724,22 @@ func (task *Task) rollbackOnReserveFailure(allocationKey, nodeID string, cycleSt
 		task.context.unreserve(podCopy, cycleState, nodeID)
 	}
 	task.context.schedulerCache.DeleteCycleState(podCopy)
-	task.rollbackAllocation(podCopy, appID, partition, allocationKey, "PodDRABindFailure",
-		fmt.Sprintf("Failed to bind dra for %s on node %s, it will be retried", alias, nodeID))
+	reason, msg := bindFailure(podCopy, err)
+	task.rollbackAllocation(podCopy, appID, partition, allocationKey, reason,
+		fmt.Sprintf("Failed to bind %s for %s on node %s, it will be retried", msg, alias, nodeID))
 }
 
-// deleteDRAReservation undoes a DRA Reserve that no bind will use.
+// deleteReservation undoes a Reserve that no bind will use.
 // This function must be called with the task lock held.
-func (task *Task) deleteDRAReservation() {
-	if task.draReservation == nil {
+func (task *Task) deleteReservation() {
+	if task.reservation == nil {
 		return
 	}
-	pod, reservation := task.pod, task.draReservation
-	task.draReservation = nil
+	pod, kept := task.pod, task.reservation
+	task.reservation = nil
 	// Unreserve can call the API server, so it runs outside the task lock
 	go func() {
-		task.context.unreserve(pod, reservation.cycleState, reservation.nodeName)
+		task.context.unreserve(pod, kept.cycleState, kept.nodeName)
 		task.context.schedulerCache.DeleteCycleState(pod)
 	}()
 }
@@ -789,12 +786,6 @@ func (task *Task) rollbackAllocation(podCopy *v1.Pod, appID, partition, allocati
 	events.GetRecorder().Eventf(podCopy, nil,
 		v1.EventTypeWarning, eventReason, eventReason, eventMsg)
 
-	if len(podCopy.Spec.Volumes) > 0 {
-		// Revert any PV/PVC assumptions made by the volume binder. Idempotent: safe to call
-		// even if AssumePodVolumes was never reached or already cleaned up internally.
-		task.context.revertPodVolumeAssumptions(allocationKey)
-	}
-
 	// Safe if the pod was never assumed.
 	task.context.ForgetPod(allocationKey)
 
@@ -819,7 +810,7 @@ func (task *Task) rollbackAllocation(podCopy *v1.Pod, appID, partition, allocati
 		zap.String("allocationKey", allocationKey))
 }
 
-// rescheduleOnBindFailure is called when volume or pod binding fails after all retries.
+// rescheduleOnBindFailure is called when PreBind fails, or the pod bind fails after all retries.
 // Move the task back to Scheduling before rolling back the allocation, so a
 // subsequent TaskAllocated event from the core (which requires Scheduling) is accepted.
 // Must be called without holding the task lock as rollbackAllocation uses context lock.
@@ -838,7 +829,7 @@ func (task *Task) rescheduleOnBindFailure(allocationKey, nodeID string, cycleSta
 	task.lock.Unlock()
 
 	// cycleState comes from the Reserve that the bind took over, nil if there was none.
-	if len(podCopy.Spec.ResourceClaims) > 0 && cycleState != nil {
+	if needsReserve(podCopy) && cycleState != nil {
 		task.context.unreserve(podCopy, cycleState, nodeID)
 	}
 	task.rollbackAllocation(podCopy, appID, partition, allocationKey, eventReason, eventMsg)

@@ -22,6 +22,7 @@ import (
 	ctx "context"
 	"fmt"
 	"maps"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,10 @@ import (
 	schedv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
+	cgotesting "k8s.io/client-go/testing"
 
 	"github.com/apache/yunikorn-core/pkg/entrypoint"
 	"github.com/apache/yunikorn-core/pkg/scheduler/objects"
@@ -61,11 +66,52 @@ type MockScheduler struct {
 }
 
 func (fc *MockScheduler) init() {
+	fc.initWith(nil)
+}
+
+// initWithObjects is init with the API client, the informer factory, and the volume and DRA informers served from
+// one fake clientset with objs. The assume caches need a resource version on objs and on every write.
+func (fc *MockScheduler) initWithObjects(t *testing.T, objs ...apiruntime.Object) *fake.Clientset {
+	clientSet := fake.NewClientset(objs...)
+	var version atomic.Int64
+	version.Store(100)
+	clientSet.PrependReactor("*", "*", func(action cgotesting.Action) (bool, apiruntime.Object, error) {
+		if write, ok := action.(cgotesting.CreateAction); ok && (action.GetVerb() == "create" || action.GetVerb() == "update") {
+			if obj, ok := write.GetObject().(metav1.Object); ok {
+				obj.SetResourceVersion(strconv.FormatInt(version.Add(1), 10))
+			}
+		}
+		return false, nil, nil
+	})
+	factory := informers.NewSharedInformerFactory(clientSet, 0)
+	fc.initWith(func(clients *client.Clients) {
+		kubeClient, ok := clients.KubeClient.(*client.KubeClientMock)
+		assert.Assert(t, ok, "unexpected kube client type")
+		kubeClient.SetClientSet(clientSet)
+		clients.InformerFactory = factory
+		clients.PVInformer = factory.Core().V1().PersistentVolumes()
+		clients.PVCInformer = factory.Core().V1().PersistentVolumeClaims()
+		clients.StorageClassInformer = factory.Storage().V1().StorageClasses()
+		clients.ResourceClaimsInformer = factory.Resource().V1().ResourceClaims()
+		clients.ResourceSlicesInformer = factory.Resource().V1().ResourceSlices()
+		clients.DeviceTaintsInformer = factory.Resource().V1().DeviceTaintRules()
+	})
+	// start after the plugins have registered their informers
+	factory.Start(t.Context().Done())
+	factory.WaitForCacheSync(t.Context().Done())
+	t.Cleanup(factory.Shutdown)
+	return clientSet
+}
+
+func (fc *MockScheduler) initWith(setClients func(*client.Clients)) {
 	fc.stopChan = make(chan struct{})
 	serviceContext := entrypoint.StartAllServices()
 	fc.rmProxy = serviceContext.RMProxy
 	mockedAPIProvider := client.NewMockedAPIProvider(false)
 	mockedAPIProvider.GetAPIs().SchedulerAPI = fc.rmProxy
+	if setClients != nil {
+		setClients(mockedAPIProvider.GetAPIs())
+	}
 	events.SetRecorder(events.NewMockedRecorder())
 
 	callbackCtx, cancelCallbacks := ctx.WithCancel(ctx.Background())

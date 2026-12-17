@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"gotest.tools/v3/assert"
@@ -40,7 +41,9 @@ import (
 	apiConfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/interpodaffinity"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeaffinity"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodename"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeports"
@@ -152,8 +155,9 @@ func (d MockReserveStateData) Clone() fwk.StateData {
 
 // MockReservePlugin implements Reserve interface
 type MockReservePlugin struct {
-	name string
-	inj  reserveInjectedResult
+	name  string
+	inj   reserveInjectedResult
+	calls *[]string // records the calls in order, if set
 }
 
 func (pl MockReservePlugin) Name() string {
@@ -162,12 +166,55 @@ func (pl MockReservePlugin) Name() string {
 
 func (pl MockReservePlugin) Reserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
 	state.Write("mock-reserve", &MockReserveStateData{counter: 1, nodeName: nodeName})
+	if pl.calls != nil {
+		*pl.calls = append(*pl.calls, "Reserve "+pl.name)
+	}
 	return fwk.NewStatus(fwk.Code(pl.inj.ReserveStatus), pl.inj.ReserveReason)
 }
 
 func (pl MockReservePlugin) Unreserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) {
 	state.Write("mock-reserve", &MockReserveStateData{counter: 0, nodeName: nodeName})
+	if pl.calls != nil {
+		*pl.calls = append(*pl.calls, "Unreserve "+pl.name)
+	}
 }
+
+// MockVolumePlugin implements PreFilter, Filter and Reserve, like VolumeBinding: Reserve needs the PreFilter state.
+type MockVolumePlugin struct {
+	name      string
+	preFilter *fwk.Status
+	result    *fwk.PreFilterResult
+	filter    *fwk.Status
+	calls     *[]string
+}
+
+func (pl *MockVolumePlugin) Name() string {
+	return pl.name
+}
+
+func (pl *MockVolumePlugin) PreFilterExtensions() fwk.PreFilterExtensions {
+	return nil
+}
+
+func (pl *MockVolumePlugin) PreFilter(_ context.Context, state fwk.CycleState, _ *v1.Pod, _ []fwk.NodeInfo) (*fwk.PreFilterResult, *fwk.Status) {
+	*pl.calls = append(*pl.calls, "PreFilter "+pl.name)
+	state.Write(fwk.StateKey(pl.name), &MockReserveStateData{})
+	return pl.result, pl.preFilter
+}
+
+func (pl *MockVolumePlugin) Filter(_ context.Context, _ fwk.CycleState, _ *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
+	*pl.calls = append(*pl.calls, "Filter "+pl.name+" "+nodeInfo.Node().Name)
+	return pl.filter
+}
+
+func (pl *MockVolumePlugin) Reserve(_ context.Context, state fwk.CycleState, _ *v1.Pod, _ string) *fwk.Status {
+	if _, err := state.Read(fwk.StateKey(pl.name)); err != nil {
+		return fwk.AsStatus(err)
+	}
+	return nil
+}
+
+func (pl *MockVolumePlugin) Unreserve(_ context.Context, _ fwk.CycleState, _ *v1.Pod, _ string) {}
 
 type MockPreBindPlugin struct {
 	name string
@@ -2992,10 +3039,169 @@ func TestReservePluginReserve(t *testing.T) {
 			assert.Equal(t, s.counter, 1, "invalid counter, reserve of reserve plugin not even called")
 			assert.Equal(t, s.nodeName, nodeName, "reserve should get the node name")
 			if tc.errorExpected != nil {
-				assert.Assert(t, pluginErr != nil, "error should not be nil")
+				assert.Equal(t, FailedPlugin(pluginErr), mockReservePlugin, "error should name the plugin")
 			} else {
 				assert.NilError(t, pluginErr, "error should be nil")
 			}
+		})
+	}
+}
+
+func TestUnreserveOrder(t *testing.T) {
+	var calls []string
+	plugins := []*MockReservePlugin{{name: "first", calls: &calls}, {name: "second", calls: &calls}}
+	r := make(runtime.Registry)
+	enabled := make([]string, 0, len(plugins))
+	for _, p := range plugins {
+		enabled = append(enabled, p.name)
+		err := r.Register(p.name, func(_ context.Context, _ runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+			return p, nil
+		})
+		assert.NilError(t, err, "failed to register Reserve plugin %s", p.name)
+	}
+	handle, _ := getFrameworkHandle()
+	config, err := prepareConfig(enabled)
+	assert.NilError(t, err)
+	p := newPredicateManagerInternal(handle, r, config, nil, nil, nil, nil, enabledPlugins(enabled...), nil)
+	pod := &v1.Pod{Name: "foo", Namespace: "test", UID: "foo-uid"}
+	cycleState := framework.NewCycleState()
+
+	assert.NilError(t, p.Reserve(pod, cycleState, "node"))
+	p.Unreserve(pod, cycleState, "node")
+	assert.DeepEqual(t, calls, []string{"Reserve first", "Reserve second", "Unreserve second", "Unreserve first"})
+}
+
+func TestNewPredicateManagerReservePlugins(t *testing.T) {
+	tests := []struct {
+		name string
+		dra  fwk.SharedDRAManager
+		want []string
+	}{
+		{name: "DRA enabled", dra: support.SharedDRAManager(), want: []string{names.VolumeBinding, names.DynamicResources}},
+		{name: "DRA disabled", dra: (*dynamicresources.DefaultDRAManager)(nil), want: []string{names.VolumeBinding}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientSet := support.ClientSet()
+			csiManager := test.NewCSIManagerMock(client.NewMockedAPIProvider(false).GetAPIs().CSINodeInformer.Lister())
+			handle := support.NewFrameworkHandle(support.Lister(), support.InformerFactory(clientSet), clientSet, csiManager, tc.dra)
+			config, err := DefaultConfig()
+			assert.NilError(t, err)
+			p, ok := NewPredicateManager(handle, plugins.NewInTreeRegistry(), config).(*predicateManagerImpl)
+			assert.Assert(t, ok)
+			assert.DeepEqual(t, pluginNames(*p.reservePlugins), tc.want)
+			assert.DeepEqual(t, pluginNames(*p.preBindPlugins), tc.want)
+			assert.DeepEqual(t, pluginNames(*p.reservePreFilters), tc.want)
+			assert.DeepEqual(t, pluginNames(*p.reserveFilters), tc.want)
+		})
+	}
+}
+
+func pluginNames[T fwk.Plugin](plugins []T) []string {
+	result := make([]string, 0, len(plugins))
+	for _, pl := range plugins {
+		result = append(result, pl.Name())
+	}
+	return result
+}
+
+func TestCreatePluginsWithPluginConfig(t *testing.T) {
+	var got runtime2.Object
+	r := make(runtime.Registry)
+	err := r.Register("volume", func(_ context.Context, args runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+		got = args
+		return &MockVolumePlugin{name: "volume"}, nil
+	})
+	assert.NilError(t, err)
+	config, err := prepareConfig([]string{"volume"})
+	assert.NilError(t, err)
+	args := &apiConfig.VolumeBindingArgs{BindTimeoutSeconds: 30}
+	config.Profiles[0].PluginConfig = []apiConfig.PluginConfig{{Name: "volume", Args: args}}
+	handle, _ := getFrameworkHandle()
+
+	newPredicateManagerInternal(handle, r, config, nil, nil, nil, nil, nil, nil)
+	assert.Equal(t, got, runtime2.Object(args), "plugin did not get the args of the profile")
+}
+
+func TestSetVolumeBindTimeout(t *testing.T) {
+	tests := []struct {
+		timeout time.Duration
+		want    int64
+	}{
+		{timeout: 30 * time.Second, want: 30},
+		{timeout: 1500 * time.Millisecond, want: 2},
+		// the plugin is not created with a negative timeout
+		{timeout: -time.Second, want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.timeout.String(), func(t *testing.T) {
+			config, err := DefaultConfig()
+			assert.NilError(t, err)
+			SetVolumeBindTimeout(config, tc.timeout)
+			var args *apiConfig.VolumeBindingArgs
+			for _, pc := range config.Profiles[0].PluginConfig {
+				if a, ok := pc.Args.(*apiConfig.VolumeBindingArgs); ok && pc.Name == names.VolumeBinding {
+					args = a
+				}
+			}
+			assert.Assert(t, args != nil, "no VolumeBinding args in the profile")
+			assert.Equal(t, args.BindTimeoutSeconds, tc.want)
+		})
+	}
+}
+
+func TestPrepareReserve(t *testing.T) {
+	tests := []struct {
+		name      string
+		preFilter *fwk.Status
+		result    *fwk.PreFilterResult
+		filter    *fwk.Status
+		calls     []string
+		wantErr   bool
+		failed    string // the plugin the error names
+	}{
+		{name: "fits", calls: []string{"PreFilter volume", "Filter volume node-1"}},
+		{name: "prefilter skip", preFilter: fwk.NewStatus(fwk.Skip), calls: []string{"PreFilter volume"}},
+		{name: "prefilter fails", preFilter: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "unbound claim"), calls: []string{"PreFilter volume"},
+			wantErr: true, failed: "volume"},
+		{name: "prefilter error", preFilter: fwk.NewStatus(fwk.Error, "no claim lister"), calls: []string{"PreFilter volume"}, wantErr: true, failed: "volume"},
+		{name: "node not in prefilter result", result: &fwk.PreFilterResult{NodeNames: sets.New("node-2")}, calls: []string{"PreFilter volume"}, wantErr: true},
+		{name: "filter fails", filter: fwk.NewStatus(fwk.Unschedulable, "volume node affinity conflict"), calls: []string{"PreFilter volume", "Filter volume node-1"},
+			wantErr: true, failed: "volume"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			// other is a PreFilter and Filter plugin that is not a Reserve plugin: it must not run
+			plugins := []*MockVolumePlugin{
+				{name: "volume", preFilter: tc.preFilter, result: tc.result, filter: tc.filter, calls: &calls},
+				{name: "other", filter: fwk.NewStatus(fwk.Unschedulable, "other"), calls: &calls},
+			}
+			r := make(runtime.Registry)
+			for _, pl := range plugins {
+				err := r.Register(pl.name, func(_ context.Context, _ runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					return pl, nil
+				})
+				assert.NilError(t, err, "failed to register plugin %s", pl.name)
+			}
+			handle, _ := getFrameworkHandle()
+			config, err := prepareConfig([]string{"volume", "other"})
+			assert.NilError(t, err)
+			all := enabledPlugins("volume", "other")
+			p := newPredicateManagerInternal(handle, r, config, nil, all, nil, all, enabledPlugins("volume"), nil)
+			pod := &v1.Pod{Name: "foo", Namespace: "test", UID: "foo-uid"}
+			node := framework.NewNodeInfo()
+			node.SetNode(&v1.Node{Name: "node-1"})
+
+			cycleState, err := p.PrepareReserve(pod, node)
+			assert.DeepEqual(t, calls, tc.calls)
+			if tc.wantErr {
+				assert.Assert(t, err != nil, "expected an error")
+				assert.Equal(t, FailedPlugin(err), tc.failed, "error should name the failed plugin")
+				return
+			}
+			assert.NilError(t, err)
+			assert.NilError(t, p.Reserve(pod, cycleState, "node-1"), "Reserve should find the PreFilter state")
 		})
 	}
 }
@@ -3073,7 +3279,7 @@ func TestPreBindPlugin(t *testing.T) {
 			assert.Assert(t, ok)
 			assert.Equal(t, s.nodeName, nodeName, "prebind should get the node name")
 			if tc.errorExpected != nil {
-				assert.Assert(t, pluginErr != nil, "error should not be nil")
+				assert.Equal(t, FailedPlugin(pluginErr), mockPreBindPlugin, "error should name the plugin")
 				p.Unreserve(tc.pod, cycleState, nodeName)
 				read, err = cycleState.Read("mock-reserve")
 				if err != nil {
