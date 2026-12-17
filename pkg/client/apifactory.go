@@ -25,9 +25,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 
 	"github.com/apache/yunikorn-k8shim/pkg/conf"
 	"github.com/apache/yunikorn-k8shim/pkg/locking"
@@ -122,29 +119,6 @@ func NewAPIFactory(scheduler api.SchedulerAPI, configs *conf.SchedulerConf, test
 	resourceClaimTemplatesInformer := informerFactory.Resource().V1().ResourceClaimTemplates()
 	deviceTaintsInformer := informerFactory.Resource().V1().DeviceTaintRules()
 	deviceClassesInformer := informerFactory.Resource().V1().DeviceClasses()
-	var capacityCheck = volumebinding.CapacityCheck{
-		CSIDriverInformer:          informerFactory.Storage().V1().CSIDrivers(),
-		CSIStorageCapacityInformer: informerFactory.Storage().V1().CSIStorageCapacities(),
-	}
-
-	// create a volume binder (needs the informers)
-	volumeBinder, err := volumebinding.NewVolumeBinder(
-		klog.NewKlogr(),
-		kubeClient.GetClientSet(),
-		feature.Features{},
-		podInformer,
-		nodeInformer,
-		csiNodeInformer,
-		pvcInformer,
-		pvInformer,
-		storageInformer,
-		capacityCheck,
-		configs.VolumeBindTimeout)
-	if err != nil {
-		log.Log(log.ShimClient).Error("unable to create the volume binder", zap.Error(err))
-		return nil, err
-	}
-
 	return &APIFactory{
 		clients: &Clients{
 			KubeClient:                     kubeClient,
@@ -166,7 +140,6 @@ func NewAPIFactory(scheduler api.SchedulerAPI, configs *conf.SchedulerConf, test
 			ReplicaSetInformer:             replicaSetInformer,
 			StatefulSetInformer:            statefulSetInformer,
 			VolumeAttachmentInformer:       volumeAttachmentInformer,
-			VolumeBinder:                   volumeBinder,
 			ResourceSlicesInformer:         resourceSlicesInformer,
 			ResourceClaimsInformer:         resourceClaimsInformer,
 			ResourceClaimTemplatesInformer: resourceClaimTemplatesInformer,

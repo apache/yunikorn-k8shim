@@ -32,7 +32,6 @@ import (
 	storageInformerV1 "k8s.io/client-go/informers/storage/v1"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/api"
@@ -72,9 +71,7 @@ type Clients struct {
 	DeviceTaintsInformer           v1.TypedDeviceTaintRuleInformer
 	DeviceClassesInformer          v1.TypedDeviceClassInformer
 
-	// volume binder handles PV/PVC related operations
-	VolumeBinder volumebinding.SchedulerVolumeBinder
-	testMode     bool
+	testMode bool
 }
 
 func (c *Clients) WaitForSync() {

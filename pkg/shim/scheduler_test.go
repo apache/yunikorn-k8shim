@@ -19,25 +19,38 @@
 package shim
 
 import (
+	ctx "context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
 	"gotest.tools/v3/assert"
 	v1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	cgotesting "k8s.io/client-go/testing"
+	k8sEvents "k8s.io/client-go/tools/events"
+	"k8s.io/component-helpers/storage/volume"
 
 	"github.com/apache/yunikorn-core/pkg/scheduler/objects"
 	"github.com/apache/yunikorn-k8shim/pkg/cache"
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/common"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
+	"github.com/apache/yunikorn-k8shim/pkg/common/events"
 	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
 	schedulerconf "github.com/apache/yunikorn-k8shim/pkg/conf"
+	"github.com/apache/yunikorn-k8shim/pkg/log"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/api"
 	siCommon "github.com/apache/yunikorn-scheduler-interface/lib/go/common"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
@@ -344,101 +357,6 @@ func TestTaskFailures(t *testing.T) {
 		"[mycluster]default", "app0001", 2)
 	assert.NilError(t, err, "number of allocations is not expected, error")
 	assert.Assert(t, task1BindAttempts.Load() >= 3, "task0001 bind should have been retried before succeeding")
-}
-
-// simulate PVC error during Context.AssumePod() call
-func TestAssumePodError(t *testing.T) {
-	cluster := MockScheduler{}
-	cluster.init()
-	binder := test.NewVolumeBinderMock()
-	binder.EnableVolumeClaimsError("unable to get volume claims")
-	cluster.apiProvider.SetVolumeBinder(binder)
-	assert.NilError(t, cluster.start(), "failed to start cluster")
-	defer cluster.stop()
-
-	err := cluster.updateConfig(configData, nil)
-	assert.NilError(t, err, "update config failed")
-	addNode(&cluster, "node-1")
-
-	// create app and task which will fail due to simulated volume error
-	taskResource := common.NewResourceBuilder().
-		AddResource(siCommon.Memory, 1000).
-		AddResource(siCommon.CPU, 1).
-		Build()
-	pod1 := createTestPod("root.a", "app0001", "task0001", taskResource)
-	cluster.AddPod(pod1)
-
-	// wait for core to deliver the first allocation to the shim; the allocationKey is
-	// set in the callback before the AssumePod retry loop starts, so it becomes
-	// visible immediately — well before the long exponential backoff runs to completion.
-	err = utils.WaitForCondition(func() bool {
-		shimApp := cluster.context.GetApplication("app0001")
-		if shimApp == nil {
-			return false
-		}
-		task := shimApp.GetTask("task0001")
-		return task != nil && task.GetAllocationKey() != ""
-	}, time.Second, 30*time.Second)
-	assert.NilError(t, err, "task allocation key was never set; core did not allocate the ask")
-
-	// with the rollback-on-AssumePod-failure implementation the task must NOT fail;
-	// instead, each failed AssumePod attempt rolls the allocation back to a pending
-	// ask in core so the scheduler can retry on a different node.
-	shimApp := cluster.context.GetApplication("app0001")
-	assert.Assert(t, shimApp != nil, "application should still be present in the shim")
-	task := shimApp.GetTask("task0001")
-	assert.Assert(t, task != nil, "task should still be present in the shim")
-	assert.Check(t, task.GetTaskState() == cache.TaskStates().Scheduling,
-		"task must be in Scheduling state while AssumePod retries are in flight")
-	assert.Equal(t, 0, len(cluster.GetBoundPods(false)),
-		"no pods should be bound when AssumePod always fails")
-}
-
-// TestAssumePodError_AbortsOnShutdown verifies that Stop() interrupts the
-// AssumePod retry loop instead of letting it run out its full 30-step,
-// ~29s backoff after shutdown.
-func TestAssumePodError_AbortsOnShutdown(t *testing.T) {
-	cluster := MockScheduler{}
-	cluster.init()
-	binder := test.NewVolumeBinderMock()
-	binder.EnableVolumeClaimsError("unable to get volume claims")
-	cluster.apiProvider.SetVolumeBinder(binder)
-	assert.NilError(t, cluster.start(), "failed to start cluster")
-
-	err := cluster.updateConfig(configData, nil)
-	assert.NilError(t, err, "update config failed")
-	addNode(&cluster, "node-1")
-
-	taskResource := common.NewResourceBuilder().
-		AddResource(siCommon.Memory, 1000).
-		AddResource(siCommon.CPU, 1).
-		Build()
-	pod1 := createTestPod("root.a", "app0001", "task0001", taskResource)
-	cluster.AddPod(pod1)
-
-	// wait until the retry loop has made repeated attempts, proving it is
-	// actively blocking the RM callback goroutine on the 1s-per-step backoff
-	err = utils.WaitForCondition(func() bool {
-		return binder.GetVolumeClaimsCallCount() >= 2
-	}, 100*time.Millisecond, 10*time.Second)
-	assert.NilError(t, err, "AssumePod retry never made repeated attempts")
-
-	countAtStop := binder.GetVolumeClaimsCallCount()
-	cluster.stop()
-
-	// at most the single attempt already in flight when Stop() ran may still land
-	err = utils.WaitForCondition(func() bool {
-		return binder.GetVolumeClaimsCallCount() <= countAtStop+1
-	}, 50*time.Millisecond, time.Second)
-	assert.NilError(t, err, "AssumePod made more than one additional attempt after shim.Stop()")
-
-	settledCount := binder.GetVolumeClaimsCallCount()
-	// the pre-fix backoff retries roughly once per second; wait more than a
-	// full step to prove the loop actually exited rather than merely being
-	// mid-sleep
-	time.Sleep(2 * time.Second)
-	assert.Equal(t, settledCount, binder.GetVolumeClaimsCallCount(),
-		"AssumePod kept retrying after shim.Stop(); the retry loop did not abort on shutdown")
 }
 
 func TestForeignPodTracking(t *testing.T) {
@@ -907,6 +825,220 @@ func TestAllocationRestoredOnNodeRegistration(t *testing.T) {
 	}
 }
 
+func TestDaemonSetPodWithBoundPVC(t *testing.T) {
+	pvc, pv := boundPVC("data")
+	cluster := MockScheduler{}
+	cluster.initWithObjects(t, pvc, pv)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(asDaemonSetPod(podWithPVC("app0001", "task0001", "data"), "node-1"))
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertRequiredNodeAllocation(t, &cluster, "node-1")
+}
+
+func TestGangMemberWithBoundPVC(t *testing.T) {
+	pvc, pv := boundPVC("data")
+	cluster := MockScheduler{}
+	cluster.initWithObjects(t, pvc, pv)
+	mockPlaceholderPods(&cluster)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(asGangMember(podWithPVC("app0001", "task0001", "data")))
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertOneReplacedPlaceholder(t, &cluster)
+}
+
+func TestDaemonSetPodWithClaim(t *testing.T) {
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, deviceClaim("gpu", "node-1")...)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(asDaemonSetPod(podWithClaim("app0001", "task0001", "gpu"), "node-1"))
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertRequiredNodeAllocation(t, &cluster, "node-1")
+	assertClaimAllocated(t, clientSet, "gpu")
+}
+
+func TestGangMemberWithClaim(t *testing.T) {
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, deviceClaim("gpu", "node-1")...)
+	mockPlaceholderPods(&cluster)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(asGangMember(podWithClaim("app0001", "task0001", "gpu")))
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertOneReplacedPlaceholder(t, &cluster)
+	assertClaimAllocated(t, clientSet, "gpu")
+}
+
+func TestPodWithUnboundPVC(t *testing.T) {
+	pod := podWithPVC("app0001", "task0001", "data")
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, append(unboundPVC("data"), pod.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})...)
+	bindClaimsOnClaimRef(clientSet)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(pod)
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertClaimVolume(t, clientSet, "data", "pv-data")
+}
+
+func TestDaemonSetPodWithUnboundPVC(t *testing.T) {
+	pod := asDaemonSetPod(podWithPVC("app0001", "task0001", "data"), "node-1")
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, append(unboundPVC("data"), pod.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})...)
+	bindClaimsOnClaimRef(clientSet)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(pod)
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertRequiredNodeAllocation(t, &cluster, "node-1")
+	assertClaimVolume(t, clientSet, "data", "pv-data")
+}
+
+func TestPodWithClaimAndUnboundPVC(t *testing.T) {
+	pod := podWithPVC("app0001", "task0001", "data")
+	pod.Spec.ResourceClaims = podWithClaim("app0001", "task0001", "gpu").Spec.ResourceClaims
+	objs := append(unboundPVC("data"), deviceClaim("gpu", "node-1")...)
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, append(objs, pod.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})...)
+	bindClaimsOnClaimRef(clientSet)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(pod)
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertClaimVolume(t, clientSet, "data", "pv-data")
+	assertClaimAllocated(t, clientSet, "gpu")
+}
+
+func TestTwoPodsWithOnePV(t *testing.T) {
+	first := podWithPVC("app0001", "task0001", "data-1")
+	second := podWithPVC("app0002", "task0002", "data-2")
+	// both claims match the PV of data-1
+	objs := append(unboundPVC("data-1"), unboundPVC("data-2")[1], first.DeepCopy(), second.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, objs...)
+	var claimRefs atomic.Int32
+	clientSet.PrependReactor("update", "persistentvolumes", func(action cgotesting.Action) (bool, apiruntime.Object, error) {
+		if update, ok := action.(cgotesting.UpdateAction); ok {
+			if pv, ok := update.GetObject().(*v1.PersistentVolume); ok && pv.Spec.ClaimRef != nil {
+				claimRefs.Add(1)
+			}
+		}
+		return false, nil, nil
+	})
+	bindClaimsOnClaimRef(clientSet)
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(first)
+	cluster.AddPod(second)
+
+	err := utils.WaitForCondition(func() bool {
+		return podBound(&cluster, "app0001", "task0001") || podBound(&cluster, "app0002", "task0002")
+	}, 10*time.Millisecond, 10*time.Second)
+	assert.NilError(t, err, "no pod was bound")
+	otherApp, otherTask := "app0002", "task0002"
+	if !podBound(&cluster, "app0001", "task0001") {
+		otherApp, otherTask = "app0001", "task0001"
+	}
+	// the other pod sees the PV assumed for the first one, so the core finds no volume for it
+	err = utils.WaitForCondition(func() bool {
+		ask := cluster.getApplicationFromCore(otherApp, partitionName).GetAllocationAsk(otherTask)
+		return ask != nil && slices.ContainsFunc(ask.GetAllocationLog(), func(entry *objects.AllocationLogEntry) bool {
+			return strings.Contains(entry.Message, "persistent volumes")
+		})
+	}, 10*time.Millisecond, 5*time.Second)
+	assert.NilError(t, err, "the core did not reject the other pod for the volume")
+	assert.Assert(t, !podBound(&cluster, otherApp, otherTask), "both pods were bound")
+	assert.Equal(t, claimRefs.Load(), int32(1), "the PV should get one claim reference")
+}
+
+func TestPodWithUnboundPVCBindTimeout(t *testing.T) {
+	originalConf := schedulerconf.GetSchedulerConf()
+	defer schedulerconf.SetSchedulerConf(originalConf)
+	newConf := originalConf.Clone()
+	newConf.VolumeBindTimeout = time.Second
+	schedulerconf.SetSchedulerConf(newConf)
+
+	// no PV controller binds the claim, so PreBind gives up after the timeout
+	pod := podWithPVC("app0001", "task0001", "data")
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, append(unboundPVC("data"), pod.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})...)
+	var claimRefTime atomic.Int64
+	clientSet.PrependReactor("update", "persistentvolumes", func(action cgotesting.Action) (bool, apiruntime.Object, error) {
+		if update, ok := action.(cgotesting.UpdateAction); ok {
+			if pv, ok := update.GetObject().(*v1.PersistentVolume); ok && pv.Spec.ClaimRef != nil {
+				claimRefTime.CompareAndSwap(0, time.Now().UnixNano())
+			}
+		}
+		return false, nil, nil
+	})
+	recorder := k8sEvents.NewFakeRecorder(1024)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(pod)
+
+	err := utils.WaitForCondition(func() bool {
+		for {
+			select {
+			case event := <-recorder.Events:
+				if strings.Contains(event, "PodVolumesBindFailure") {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}, 10*time.Millisecond, 10*time.Second)
+	assert.NilError(t, err, "PreBind did not time out")
+	assert.Assert(t, claimRefTime.Load() != 0, "PreBind did not set the claim reference on the PV")
+	waited := time.Since(time.Unix(0, claimRefTime.Load()))
+	assert.Assert(t, waited >= 900*time.Millisecond, "PreBind gave up after %v, before the timeout", waited)
+}
+
 func createTestPod(queue string, appID string, taskID string, taskResource *si.Resource) *v1.Pod {
 	containers := make([]v1.Container, 0)
 	c1Resources := make(map[v1.ResourceName]resource.Quantity)
@@ -945,4 +1077,216 @@ func createTestPod(queue string, appID string, taskID string, taskResource *si.R
 			Phase: v1.PodPending,
 		},
 	}
+}
+
+// boundPVC returns a PVC that is bound to a PV without node affinity, and that PV.
+func boundPVC(name string) (*v1.PersistentVolumeClaim, *v1.PersistentVolume) {
+	size := v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Gi")}
+	modes := []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}
+	pvc := &v1.PersistentVolumeClaim{
+		Name:        name,
+		Namespace:   "default",
+		UID:         types.UID("uid-" + name),
+		Annotations: map[string]string{volume.AnnBindCompleted: "yes"},
+		Spec: v1.PersistentVolumeClaimSpec{
+			AccessModes: modes,
+			Resources:   v1.VolumeResourceRequirements{Requests: size},
+			VolumeName:  "pv-" + name,
+		},
+		Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+	}
+	pv := &v1.PersistentVolume{
+		Name: "pv-" + name,
+		Spec: v1.PersistentVolumeSpec{
+			Capacity:               size,
+			AccessModes:            modes,
+			ClaimRef:               &v1.ObjectReference{Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID},
+			PersistentVolumeSource: v1.PersistentVolumeSource{NFS: &v1.NFSVolumeSource{Server: "nfs", Path: "/" + name}},
+		},
+		Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
+	}
+	return pvc, pv
+}
+
+func podWithPVC(appID, taskID, pvcName string) *v1.Pod {
+	res := common.NewResourceBuilder().AddResource(siCommon.Memory, 10000000).AddResource(siCommon.CPU, 1).Build()
+	pod := createTestPod("root.a", appID, taskID, res)
+	pod.Spec.Volumes = []v1.Volume{{
+		Name:         "data",
+		VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: pvcName}},
+	}}
+	return pod
+}
+
+// asDaemonSetPod makes pod a DaemonSet pod that requires node.
+func asDaemonSetPod(pod *v1.Pod, node string) *v1.Pod {
+	pod.OwnerReferences = []apis.OwnerReference{{APIVersion: "apps/v1", Kind: constants.DaemonSetType, Name: "ds", UID: "ds-uid"}}
+	pod.Spec.Affinity = &v1.Affinity{NodeAffinity: &v1.NodeAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+			MatchFields: []v1.NodeSelectorRequirement{{Key: "metadata.name", Operator: v1.NodeSelectorOpIn, Values: []string{node}}},
+		}}},
+	}}
+	return pod
+}
+
+func assertRequiredNodeAllocation(t *testing.T, cluster *MockScheduler, node string) {
+	t.Helper()
+	allocs := cluster.getApplicationFromCore("app0001", partitionName).GetAllAllocations()
+	assert.Equal(t, len(allocs), 1)
+	assert.Equal(t, allocs[0].GetRequiredNode(), node, "pod was not allocated as a required node pod")
+}
+
+// mockPlaceholderPods makes the placeholders that the shim creates and deletes come back through the informer.
+func mockPlaceholderPods(cluster *MockScheduler) {
+	cluster.apiProvider.MockCreateFn(func(pod *v1.Pod) (*v1.Pod, error) {
+		pod.UID = types.UID("uid-" + pod.Name)
+		go cluster.apiProvider.AddPod(pod)
+		return pod, nil
+	})
+	cluster.apiProvider.MockDeleteFn(func(pod *v1.Pod) error {
+		go cluster.apiProvider.DeletePod(pod)
+		return nil
+	})
+}
+
+// asGangMember makes pod the only member of a gang with two placeholders.
+func asGangMember(pod *v1.Pod) *v1.Pod {
+	// with a zero creation time the placeholder timeout has passed, and no placeholders are created
+	pod.CreationTimestamp = apis.Now()
+	pod.Annotations = map[string]string{
+		constants.AnnotationTaskGroupName: "group",
+		constants.AnnotationTaskGroups:    `[{"name":"group","minMember":2,"minResource":{"cpu":"1","memory":"10M"}}]`,
+	}
+	return pod
+}
+
+// assertOneReplacedPlaceholder checks that the pod replaced a placeholder at the first try: a failed replacement
+// still uses up a placeholder, and the pod is then bound once all are used up.
+func assertOneReplacedPlaceholder(t *testing.T, cluster *MockScheduler) {
+	t.Helper()
+	app := cluster.getApplicationFromCore("app0001", partitionName)
+	err := utils.WaitForCondition(func() bool {
+		phData := app.GetAllPlaceholderData()
+		return len(phData) == 1 && phData[0].Replaced == 1
+	}, 10*time.Millisecond, 5*time.Second)
+	assert.NilError(t, err, "expected one replaced placeholder")
+}
+
+// unboundPVC returns a WaitForFirstConsumer PVC, its storage class, and an available PV that matches it.
+func unboundPVC(name string) []apiruntime.Object {
+	size := v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Gi")}
+	modes := []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}
+	waitForFirstConsumer := storagev1.VolumeBindingWaitForFirstConsumer
+	return []apiruntime.Object{
+		&storagev1.StorageClass{Name: "local", ResourceVersion: "1", Provisioner: "kubernetes.io/no-provisioner", VolumeBindingMode: &waitForFirstConsumer},
+		&v1.PersistentVolumeClaim{
+			Name:            name,
+			Namespace:       "default",
+			UID:             types.UID("uid-" + name),
+			ResourceVersion: "1",
+			Spec: v1.PersistentVolumeClaimSpec{
+				AccessModes:      modes,
+				Resources:        v1.VolumeResourceRequirements{Requests: size},
+				StorageClassName: new("local"),
+			},
+			Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimPending},
+		},
+		&v1.PersistentVolume{
+			Name:            "pv-" + name,
+			ResourceVersion: "1",
+			Spec: v1.PersistentVolumeSpec{
+				Capacity:               size,
+				AccessModes:            modes,
+				StorageClassName:       "local",
+				PersistentVolumeSource: v1.PersistentVolumeSource{NFS: &v1.NFSVolumeSource{Server: "nfs", Path: "/" + name}},
+			},
+			Status: v1.PersistentVolumeStatus{Phase: v1.VolumeAvailable},
+		},
+	}
+}
+
+// bindClaimsOnClaimRef binds a claim to its PV, as the PV controller does, once the scheduler sets the claim reference.
+func bindClaimsOnClaimRef(clientSet *fake.Clientset) {
+	clientSet.PrependReactor("update", "persistentvolumes", func(action cgotesting.Action) (bool, apiruntime.Object, error) {
+		if update, ok := action.(cgotesting.UpdateAction); ok {
+			if pv, ok := update.GetObject().(*v1.PersistentVolume); ok && pv.Spec.ClaimRef != nil {
+				go bindClaim(clientSet, pv.Spec.ClaimRef.Name, pv.Name)
+			}
+		}
+		return false, nil, nil
+	})
+}
+
+func bindClaim(clientSet *fake.Clientset, claim, volumeName string) {
+	pvc, err := clientSet.CoreV1().PersistentVolumeClaims("default").Get(ctx.Background(), claim, apis.GetOptions{})
+	if err == nil {
+		pvc.Spec.VolumeName = volumeName
+		pvc.Annotations = map[string]string{volume.AnnBindCompleted: "yes"}
+		pvc.Status.Phase = v1.ClaimBound
+		_, err = clientSet.CoreV1().PersistentVolumeClaims("default").Update(ctx.Background(), pvc, apis.UpdateOptions{})
+	}
+	if err != nil {
+		log.Log(log.Test).Error("unable to bind the claim", zap.String("claim", claim), zap.Error(err))
+	}
+}
+
+func assertClaimVolume(t *testing.T, clientSet *fake.Clientset, claim, volumeName string) {
+	t.Helper()
+	pvc, err := clientSet.CoreV1().PersistentVolumeClaims("default").Get(t.Context(), claim, apis.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, pvc.Spec.VolumeName, volumeName, "claim was not bound to the PV")
+}
+
+func podBound(cluster *MockScheduler, appID, taskID string) bool {
+	app := cluster.context.GetApplication(appID)
+	if app == nil {
+		return false
+	}
+	task := app.GetTask(taskID)
+	return task != nil && task.GetTaskState() == cache.TaskStates().Bound
+}
+
+// deviceClaim returns a ResourceClaim for one device, its device class, and a ResourceSlice with one device on node.
+func deviceClaim(name, node string) []apiruntime.Object {
+	return []apiruntime.Object{
+		&resourcev1.DeviceClass{
+			Name:            "gpu",
+			ResourceVersion: "1",
+			Spec:            resourcev1.DeviceClassSpec{Selectors: []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == "gpu.example.com"`}}}},
+		},
+		&resourcev1.ResourceSlice{
+			Name:            node + "-gpu",
+			ResourceVersion: "1",
+			Spec: resourcev1.ResourceSliceSpec{
+				Driver:   "gpu.example.com",
+				Pool:     resourcev1.ResourcePool{Name: node, ResourceSliceCount: 1},
+				NodeName: new(node),
+				Devices:  []resourcev1.Device{{Name: "gpu-0"}},
+			},
+		},
+		&resourcev1.ResourceClaim{
+			Name:            name,
+			Namespace:       "default",
+			UID:             types.UID("uid-" + name),
+			ResourceVersion: "1",
+			Spec: resourcev1.ResourceClaimSpec{Devices: resourcev1.DeviceClaim{Requests: []resourcev1.DeviceRequest{{
+				Name:    "gpu",
+				Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: "gpu", AllocationMode: resourcev1.DeviceAllocationModeExactCount, Count: 1},
+			}}}},
+		},
+	}
+}
+
+func podWithClaim(appID, taskID, claimName string) *v1.Pod {
+	res := common.NewResourceBuilder().AddResource(siCommon.Memory, 10000000).AddResource(siCommon.CPU, 1).Build()
+	pod := createTestPod("root.a", appID, taskID, res)
+	pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "gpu", ResourceClaimName: new(claimName)}}
+	return pod
+}
+
+func assertClaimAllocated(t *testing.T, clientSet *fake.Clientset, name string) {
+	t.Helper()
+	claim, err := clientSet.ResourceV1().ResourceClaims("default").Get(t.Context(), name, apis.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, claim.Status.Allocation != nil, "claim has no allocation")
 }

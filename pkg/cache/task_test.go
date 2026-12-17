@@ -34,16 +34,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 
 	"github.com/apache/yunikorn-k8shim/pkg/cache/external"
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	"github.com/apache/yunikorn-k8shim/pkg/common/events"
-	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
 	"github.com/apache/yunikorn-k8shim/pkg/dispatcher"
 	"github.com/apache/yunikorn-k8shim/pkg/locking"
+	"github.com/apache/yunikorn-k8shim/pkg/plugin/predicates"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
 
@@ -1117,7 +1117,7 @@ func TestRescheduleOnBindFailure_ClearsStateAndReschedules(t *testing.T) {
 	mockedContext.schedulerCache.UpdateNode(nodeForTest(fakeNodeName, "10G", "10"))
 	pod := task.GetTaskPod().DeepCopy()
 	pod.Spec.NodeName = fakeNodeName
-	mockedContext.schedulerCache.AssumePod(pod, true)
+	mockedContext.schedulerCache.AssumePod(pod)
 	task.sm.SetState(TaskStates().Allocated)
 	pm := NewMockPredicateManager(false, false, false, false, false)
 	mockedContext.predManager = pm
@@ -1211,9 +1211,9 @@ func TestPostTaskAllocated_BindExhaustedReschedules(t *testing.T) {
 	assert.Assert(t, rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should be sent")
 }
 
-// TestPostTaskAllocatedWithDRABindings verifies that a failed DRA bind is rolled back, and that
+// TestPostTaskAllocatedWithReservePlugins verifies that a failed DRA or volume bind is rolled back, and that
 // Unreserve runs once unless no Reserve was kept.
-func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
+func TestPostTaskAllocatedWithReservePlugins(t *testing.T) {
 	events.SetRecorder(events.NewMockedRecorder())
 	defer events.SetRecorder(events.NewMockedRecorder())
 	defer setShortBindBackoff(5)()
@@ -1223,8 +1223,8 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 	tests := []struct {
 		name             string
 		noReservation    bool
+		volumeOnly       bool // a PVC and no resource claim
 		failPreBind      bool
-		failVolumeBind   bool
 		failPodBind      bool
 		removePod        bool
 		removeNode       bool
@@ -1235,7 +1235,8 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 		{name: "success"},
 		{name: "no reservation", noReservation: true, shouldReschedule: true},
 		{name: "fail prebind", failPreBind: true, shouldReschedule: true, unreserveCalls: 1},
-		{name: "fail volume bind", failVolumeBind: true, shouldReschedule: true, unreserveCalls: 1},
+		{name: "volume", volumeOnly: true},
+		{name: "fail volume prebind", volumeOnly: true, failPreBind: true, shouldReschedule: true, unreserveCalls: 1},
 		{name: "fail pod bind", failPodBind: true, shouldReschedule: true, unreserveCalls: 1},
 		{name: "pod removed during pod bind", failPodBind: true, removePod: true, shouldReschedule: true, unreserveCalls: 1},
 		{name: "node removed during pod bind", failPodBind: true, removeNode: true, shouldReschedule: true, unreserveCalls: 1},
@@ -1246,9 +1247,11 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			draTestPod := newDRATestPod("dra-bind-fail-pod", "dra-bind-fail-uid")
 			apis := client.NewMockedAPIProvider(false)
-			if tt.failVolumeBind {
-				draTestPod.Spec.Volumes = []v1.Volume{{Name: "test"}}
-				apis.GetAPIs().VolumeBinder.(*test.VolumeBinderMock).EnableVolumeClaimsError("permanent volume bind error") //nolint:errcheck
+			if tt.volumeOnly {
+				draTestPod.Spec.ResourceClaims = nil
+				draTestPod.Spec.Volumes = []v1.Volume{{Name: "data", VolumeSource: v1.VolumeSource{
+					PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
+				}}}
 			}
 			cache := external.NewSchedulerCache(apis.GetAPIs())
 			node2 := nodeForTest(fakeNodeName, "10G", "10")
@@ -1291,7 +1294,7 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 			task := NewTask(taskUID1, app, mockedContext, draTestPod)
 			task.sm.SetState(TaskStates().Scheduling)
 			if !tt.noReservation {
-				setDRAReservation(task, cycleState, fakeNodeName)
+				setReservation(task, cycleState, fakeNodeName)
 			}
 
 			var unreserved, unreservedLocked, unreservedWrongArgs atomic.Int32
@@ -1323,7 +1326,7 @@ func TestPostTaskAllocatedWithDRABindings(t *testing.T) {
 				}, 10*time.Millisecond, 3*time.Second)
 				assert.NilError(t, err, "pod should be bound")
 				assert.Assert(t, !rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should not be sent")
-				assert.Assert(t, getDRAReservation(task) == nil, "the bind should take the reservation")
+				assert.Assert(t, getReservation(task) == nil, "the bind should take the reservation")
 			}
 			assert.Equal(t, tt.unreserveCalls, unreserved.Load(), "unexpected number of unreserve calls")
 			assert.Equal(t, int32(0), unreservedWrongArgs.Load(), "unreserve should get the pod, cycle state and node of the bind")
@@ -1348,22 +1351,74 @@ func taskLockFree(task *Task) bool {
 	}
 }
 
-// getDRAReservation returns a copy of the reservation on the task, nil if it has none.
-func getDRAReservation(task *Task) *draReservation {
+// getReservation returns a copy of the reservation on the task, nil if it has none.
+func getReservation(task *Task) *reservation {
 	task.lock.RLock()
 	defer task.lock.RUnlock()
-	if task.draReservation == nil {
+	if task.reservation == nil {
 		return nil
 	}
-	reservation := *task.draReservation
-	return &reservation
+	kept := *task.reservation
+	return &kept
 }
 
-// setDRAReservation puts a reservation on the task, as reserveDRA does after a successful Reserve.
-func setDRAReservation(task *Task, cycleState *framework.CycleState, nodeName string) {
+// setReservation puts a reservation on the task, as reserve does after a successful Reserve.
+func setReservation(task *Task, cycleState *framework.CycleState, nodeName string) {
 	task.lock.Lock()
 	defer task.lock.Unlock()
-	task.draReservation = &draReservation{cycleState: cycleState, nodeName: nodeName}
+	task.reservation = &reservation{cycleState: cycleState, nodeName: nodeName}
+}
+
+func TestNeedsReserve(t *testing.T) {
+	claim := v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}
+	ephemeral := v1.VolumeSource{Ephemeral: &v1.EphemeralVolumeSource{}}
+	configMap := v1.VolumeSource{ConfigMap: &v1.ConfigMapVolumeSource{}}
+	tests := []struct {
+		name   string
+		claims []v1.PodResourceClaim
+		volume *v1.VolumeSource
+		want   bool
+	}{
+		{name: "nothing to reserve"},
+		{name: "resource claim", claims: []v1.PodResourceClaim{{Name: "gpu"}}, want: true},
+		{name: "volume claim", volume: &claim, want: true},
+		{name: "ephemeral volume", volume: &ephemeral, want: true},
+		{name: "config map", volume: &configMap},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &v1.Pod{Spec: v1.PodSpec{ResourceClaims: tt.claims}}
+			if tt.volume != nil {
+				pod.Spec.Volumes = []v1.Volume{{Name: "data", VolumeSource: *tt.volume}}
+			}
+			assert.Equal(t, needsReserve(pod), tt.want)
+		})
+	}
+}
+
+func TestBindFailure(t *testing.T) {
+	volume := v1.Volume{Name: "data", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}
+	both := &v1.Pod{Spec: v1.PodSpec{ResourceClaims: []v1.PodResourceClaim{{Name: "gpu"}}, Volumes: []v1.Volume{volume}}}
+	volumeOnly := &v1.Pod{Spec: v1.PodSpec{Volumes: []v1.Volume{volume}}}
+	tests := []struct {
+		name   string
+		pod    *v1.Pod
+		err    error
+		reason string
+		msg    string
+	}{
+		{name: "volume plugin", pod: both, err: &predicates.PluginError{Plugin: names.VolumeBinding}, reason: "PodVolumesBindFailure", msg: "volumes"},
+		{name: "DRA plugin", pod: both, err: &predicates.PluginError{Plugin: names.DynamicResources}, reason: "PodDRABindFailure", msg: "dra"},
+		{name: "no plugin, claims", pod: both, err: ErrorCycleStateNotFound, reason: "PodDRABindFailure", msg: "dra"},
+		{name: "no plugin, volume", pod: volumeOnly, err: ErrorNodeNotFound, reason: "PodVolumesBindFailure", msg: "volumes"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reason, msg := bindFailure(tt.pod, tt.err)
+			assert.Equal(t, reason, tt.reason)
+			assert.Equal(t, msg, tt.msg)
+		})
+	}
 }
 
 func TestLeavingSchedulingDeletesDRAReservation(t *testing.T) {
@@ -1378,7 +1433,7 @@ func TestLeavingSchedulingDeletesDRAReservation(t *testing.T) {
 			task, pm, _ := newDRAReserveTest(t, false, TaskStates().Scheduling)
 			pod := task.GetTaskPod()
 			cycleState := framework.NewCycleState()
-			setDRAReservation(task, cycleState, fakeNodeName)
+			setReservation(task, cycleState, fakeNodeName)
 			var unreserved, wrongArgs, locked atomic.Int32
 			pm.unreserveFn = func(p *v1.Pod, cs *framework.CycleState, nodeName string) {
 				if p.UID != pod.UID || cs != cycleState || nodeName != fakeNodeName {
@@ -1397,7 +1452,7 @@ func TestLeavingSchedulingDeletesDRAReservation(t *testing.T) {
 			assert.NilError(t, err, "the cycle state of the dropped reservation should be deleted")
 			assert.Equal(t, int32(0), wrongArgs.Load(), "unreserve should get the pod, cycle state and node of the reservation")
 			assert.Equal(t, int32(0), locked.Load(), "unreserve should not run with the task lock held")
-			assert.Assert(t, getDRAReservation(task) == nil, "the reservation should be deleted")
+			assert.Assert(t, getReservation(task) == nil, "the reservation should be deleted")
 		})
 	}
 }
@@ -1408,8 +1463,9 @@ func TestPostTaskAllocatedWithPodUpdateDuringPreBind(t *testing.T) {
 	task, pm, _ := newDRAReserveTest(t, false, TaskStates().Scheduling)
 	mockedContext, app, pod := task.context, task.application, task.GetTaskPod()
 	cache := mockedContext.schedulerCache
-	cycleState := cache.GetCycleState(pod)
-	setDRAReservation(task, cycleState, fakeNodeName)
+	// PreBind must get the cycle state of the reservation, not the one in the cache
+	cycleState := framework.NewCycleState()
+	setReservation(task, cycleState, fakeNodeName)
 
 	inPreBind, releasePreBind := make(chan struct{}), make(chan struct{})
 	var wrongArgs atomic.Bool
@@ -1450,200 +1506,7 @@ func TestPostTaskAllocatedWithPodUpdateDuringPreBind(t *testing.T) {
 		return task.GetTaskSchedulingState() == TaskSchedAllocated && cache.GetCycleState(pod) == nil
 	}, 10*time.Millisecond, time.Second)
 	assert.NilError(t, err, "pod should be bound")
-	assert.Assert(t, !wrongArgs.Load(), "PreBind should get the pod, the cycle state in the cache and the node")
-}
-
-// TestPostTaskAllocated_VolumeBindExhaustedReschedules verifies that when volume binding
-// keeps failing, the allocation is rolled back and the task returns to Scheduling.
-func TestPostTaskAllocated_VolumeBindExhaustedReschedules(t *testing.T) {
-	binder := test.NewVolumeBinderMock()
-	binder.SetAllBound(false)
-	binder.SetPodVolumes(&volumebinding.PodVolumes{})
-	binder.EnableBindPodVolumesError("permanent volume bind error")
-	mockedContext := initAssumePodTest(binder)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-	defer setShortBindBackoff(2)()
-
-	apiProvider := mockedContext.apiProvider.(*client.MockedAPIProvider) //nolint:errcheck
-	var rollbackSent atomic.Bool
-	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
-		if request.Releases != nil {
-			for _, rel := range request.Releases.AllocationsToRelease {
-				if rel.TerminationType == si.TerminationType_SCHEDULING_FAILED_ON_RM {
-					rollbackSent.Store(true)
-				}
-			}
-		}
-		return nil
-	})
-
-	// assume the pod so it is present in the scheduler cache with volumes not fully bound
-	err := mockedContext.AssumePod(pod1UID, fakeNodeName)
-	assert.NilError(t, err, "failed to assume pod")
-
-	app := NewApplication(appID, queue, testUser, testGroups, map[string]string{},
-		apiProvider.GetAPIs().SchedulerAPI)
-	task := NewTask(pod1UID, app, mockedContext, newBindTestPod(podName1, pod1UID))
-	task.sm.SetState(TaskStates().Scheduling)
-
-	err = task.handle(NewAllocateTaskEvent(app.applicationID, task.taskID, pod1UID, fakeNodeName))
-	assert.NilError(t, err, "failed to handle AllocateTask event")
-
-	err = utils.WaitForCondition(func() bool {
-		return task.GetTaskState() == TaskStates().Scheduling
-	}, 10*time.Millisecond, 3*time.Second)
-	assert.NilError(t, err, "task should be moved back to Scheduling after volume bind exhaustion")
-	assert.Equal(t, "", task.GetAllocationKey(), "allocationKey should be cleared after rollback")
-	assert.Equal(t, "", task.GetNodeName(), "nodeName should be cleared after rollback")
-	assert.Assert(t, rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should be sent")
-}
-
-// TestPostTaskAllocated_RevertsPodVolumes verifies that the volumes AssumePod assumed are reverted once
-// when a bind fails before BindPodVolumes, and not when it fails later.
-func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
-	deleteNode := func(ctx *Context, _ *test.VolumeBinderMock) {
-		ctx.deleteNode(ctx.schedulerCache.GetNode(fakeNodeName).Node())
-	}
-	conflictVolumes := func(_ *Context, binder *test.VolumeBinderMock) {
-		binder.SetConflictReasons("node(s) had volume node affinity conflict")
-	}
-	failVolumeBind := func(_ *Context, binder *test.VolumeBinderMock) {
-		binder.EnableBindPodVolumesError("permanent volume bind error")
-	}
-	deleteAtLookup := func(ctx *Context, binder *test.VolumeBinderMock) {
-		binder.MockFindPodVolumesFn(func() { ctx.DeletePod(ctx.schedulerCache.GetPod(pod1UID)) })
-	}
-	// the bind takes the volumes between the RemovePod and the revert of a delete
-	removeAtLookup := func(ctx *Context, binder *test.VolumeBinderMock) {
-		binder.MockFindPodVolumesFn(func() { ctx.schedulerCache.RemovePod(ctx.schedulerCache.GetPod(pod1UID)) })
-	}
-	deleteAtBind := func(ctx *Context, binder *test.VolumeBinderMock) {
-		binder.MockBindPodVolumesFn(func() { ctx.DeletePod(ctx.schedulerCache.GetPod(pod1UID)) })
-	}
-	tests := []struct {
-		name        string
-		setup       func(ctx *Context, binder *test.VolumeBinderMock)
-		deletesPod  bool
-		volumeBinds int32
-		podBinds    int32
-		reverts     int
-	}{
-		{name: "node deleted before the volume bind", setup: deleteNode, reverts: 1},
-		{name: "volume conflict before the volume bind", setup: conflictVolumes, reverts: 1},
-		{name: "volume bind fails", setup: failVolumeBind, volumeBinds: 2},
-		{name: "pod deleted during the volume lookup", setup: deleteAtLookup, deletesPod: true, reverts: 1},
-		{name: "pod removed from the cache during the volume lookup", setup: removeAtLookup, volumeBinds: 1, podBinds: 2},
-		{name: "pod deleted during the volume bind", setup: deleteAtBind, deletesPod: true, volumeBinds: 1, podBinds: 2},
-		{name: "pod bind fails after the volume bind", volumeBinds: 1, podBinds: 2},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			binder := test.NewVolumeBinderMock()
-			binder.SetAllBound(false)
-			binder.SetPodVolumes(&volumebinding.PodVolumes{})
-			mockedContext := initAssumePodTest(binder)
-			defer dispatcher.UnregisterAllEventHandlers()
-			defer dispatcher.Stop()
-			defer setShortBindBackoff(2)()
-
-			apiProvider := mockedContext.apiProvider.(*client.MockedAPIProvider) //nolint:errcheck
-			var podBinds atomic.Int32
-			apiProvider.MockBindFn(func(_ *v1.Pod, _ string) error {
-				podBinds.Add(1)
-				return fmt.Errorf("permanent bind error")
-			})
-			var rollbackSent atomic.Bool
-			apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
-				if request.Releases != nil {
-					for _, rel := range request.Releases.AllocationsToRelease {
-						if rel.TerminationType == si.TerminationType_SCHEDULING_FAILED_ON_RM {
-							rollbackSent.Store(true)
-						}
-					}
-				}
-				return nil
-			})
-
-			assert.NilError(t, mockedContext.AssumePod(pod1UID, fakeNodeName))
-			if tt.setup != nil {
-				tt.setup(mockedContext, binder)
-			}
-			appTask := mockedContext.getTask(appID, pod1UID)
-			task := NewTask(pod1UID, mockedContext.getApplication(appID), mockedContext, newBindTestPod(podName1, pod1UID))
-			task.sm.SetState(TaskStates().Scheduling)
-			err := task.handle(NewAllocateTaskEvent(appID, task.taskID, pod1UID, fakeNodeName))
-			assert.NilError(t, err, "failed to handle AllocateTask event")
-
-			err = utils.WaitForCondition(rollbackSent.Load, 10*time.Millisecond, 3*time.Second)
-			assert.NilError(t, err, "SCHEDULING_FAILED_ON_RM release request should be sent")
-			assert.Equal(t, tt.reverts, binder.RevertCalledCount())
-			assert.Equal(t, tt.volumeBinds, binder.GetBindCount(), "BindPodVolumes calls")
-			assert.Equal(t, tt.podBinds, podBinds.Load(), "pod bind calls")
-			if tt.deletesPod {
-				// consume CompleteTask before stopping the dispatcher so it cannot reach the next test
-				err = utils.WaitForCondition(func() bool { return appTask.GetTaskState() == TaskStates().Completed }, 10*time.Millisecond, time.Second)
-				assert.NilError(t, err, "CompleteTask was not handled")
-			}
-		})
-	}
-}
-
-// TestPostTaskAllocated_VolumeBindNoRetryOnBindingVolumesError verifies that when volume binding
-// fails with a "binding volumes:" error, retries are stopped immediately and the allocation is rolled back.
-func TestPostTaskAllocated_VolumeBindNoRetryOnBindingVolumesError(t *testing.T) {
-	binder := test.NewVolumeBinderMock()
-	binder.SetAllBound(false)
-	binder.SetPodVolumes(&volumebinding.PodVolumes{})
-	binder.EnableBindPodVolumesError("binding volumes: timed out waiting for volume binding")
-	mockedContext := initAssumePodTest(binder)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-
-	// Using a long backoff to prove it doesn't wait for retries
-	origBackoff := retryBackoff
-	retryBackoff = wait.Backoff{
-		Steps:    5,
-		Duration: 10 * time.Second,
-		Factor:   2,
-	}
-	defer func() {
-		retryBackoff = origBackoff
-	}()
-
-	apiProvider := mockedContext.apiProvider.(*client.MockedAPIProvider) //nolint:errcheck
-	var rollbackSent atomic.Bool
-	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
-		if request.Releases != nil {
-			for _, rel := range request.Releases.AllocationsToRelease {
-				if rel.TerminationType == si.TerminationType_SCHEDULING_FAILED_ON_RM {
-					rollbackSent.Store(true)
-				}
-			}
-		}
-		return nil
-	})
-
-	// assume the pod so it is present in the scheduler cache with volumes not fully bound
-	err := mockedContext.AssumePod(pod1UID, fakeNodeName)
-	assert.NilError(t, err, "failed to assume pod")
-
-	app := NewApplication(appID, queue, testUser, testGroups, map[string]string{},
-		apiProvider.GetAPIs().SchedulerAPI)
-	task := NewTask(pod1UID, app, mockedContext, newBindTestPod(podName1, pod1UID))
-	task.sm.SetState(TaskStates().Scheduling)
-
-	err = task.handle(NewAllocateTaskEvent(app.applicationID, task.taskID, pod1UID, fakeNodeName))
-	assert.NilError(t, err, "failed to handle AllocateTask event")
-
-	err = utils.WaitForCondition(func() bool {
-		return task.GetTaskState() == TaskStates().Scheduling
-	}, 10*time.Millisecond, 3*time.Second)
-	assert.NilError(t, err, "task should be moved back to Scheduling without retrying for binding volumes error")
-	assert.Equal(t, int32(1), binder.GetBindCount(), "bindPodVolumes should only be called once when error starts with 'binding volumes:'")
-	assert.Equal(t, "", task.GetAllocationKey(), "allocationKey should be cleared after rollback")
-	assert.Equal(t, "", task.GetNodeName(), "nodeName should be cleared after rollback")
-	assert.Assert(t, rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should be sent")
+	assert.Assert(t, !wrongArgs.Load(), "PreBind should get the pod, the cycle state of the reservation and the node")
 }
 
 // A release must not retain either FSM lock: core callbacks may update the

@@ -92,10 +92,9 @@ type ContainerDao struct {
 }
 
 type PodSchedulingInfoDao struct {
-	Namespace       string    `json:"-"`
-	Name            string    `json:"-"`
-	UID             types.UID `json:"uid,omitempty"`
-	AssignedNode    string    `json:"assignedNode,omitempty"`
-	Assumed         bool      `json:"assumed,omitempty"`
-	AllVolumesBound bool      `json:"allVolumesBound,omitempty"`
+	Namespace    string    `json:"-"`
+	Name         string    `json:"-"`
+	UID          types.UID `json:"uid,omitempty"`
+	AssignedNode string    `json:"assignedNode,omitempty"`
+	Assumed      bool      `json:"assumed,omitempty"`
 }
