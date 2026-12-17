@@ -185,6 +185,55 @@ func TestUpdateAllocation_PlaceholderTask_AssumePodFails(t *testing.T) {
 	assert.Assert(t, assumePodErrorFound, "no event with reason 'AssumePodError' was recorded")
 }
 
+func TestUpdateAllocation_NewTask_PodRemoved(t *testing.T) {
+	for name, tc := range map[string]struct {
+		placeholder bool
+		dra         bool
+	}{
+		"pod":         {},
+		"DRA pod":     {dra: true},
+		"placeholder": {placeholder: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			callback, context := initCallbackTest(t, false, tc.placeholder)
+			defer dispatcher.UnregisterAllEventHandlers()
+			defer dispatcher.Stop()
+			task := context.getTask(appID, taskUID1)
+			task.application.sm.SetState(ApplicationStates().Running)
+			if tc.dra {
+				task.pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "gpu"}}
+			}
+			// as after the pod delete, before its CompleteTask is handled
+			context.schedulerCache.RemovePod(task.GetTaskPod())
+
+			var releases, rollbacks atomic.Int32
+			//nolint:errcheck
+			context.apiProvider.(*client.MockedAPIProvider).MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+				if request.Releases != nil {
+					for _, rel := range request.Releases.AllocationsToRelease {
+						switch rel.TerminationType {
+						case si.TerminationType_STOPPED_BY_RM:
+							releases.Add(1)
+						case si.TerminationType_SCHEDULING_FAILED_ON_RM:
+							rollbacks.Add(1)
+						}
+					}
+				}
+				return nil
+			})
+
+			start := time.Now()
+			err := callback.UpdateAllocation(&si.AllocationResponse{
+				New: []*si.Allocation{{ApplicationID: appID, AllocationKey: taskUID1, NodeID: fakeNodeName}},
+			})
+			assert.NilError(t, err, "error updating allocation")
+			assert.Assert(t, time.Since(start) < time.Second, "AssumePod should not be retried")
+			assert.Equal(t, int32(1), releases.Load(), "the allocation should be released")
+			assert.Equal(t, int32(0), rollbacks.Load(), "the allocation should not be rolled back")
+		})
+	}
+}
+
 // TestUpdateAllocation_ContextCanceled_ProcessesRemainingBatch verifies that a
 // canceled stopCtx aborts AssumePod retries without dropping the rest of the
 // response.New batch or rolling back the already-canceled allocation.

@@ -151,6 +151,10 @@ func (v *VolumeBinderMock) EnableBindPodVolumesError(message string) {
 	v.bindError = errors.New(message)
 }
 
+func (v *VolumeBinderMock) SetBindPodVolumesError(err error) {
+	v.bindError = err
+}
+
 func (v *VolumeBinderMock) SetConflictReasons(reasons ...string) {
 	var conflicts []volumebinding.ConflictReason
 	for _, r := range reasons {
