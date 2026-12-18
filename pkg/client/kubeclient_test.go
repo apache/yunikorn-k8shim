@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 )
 
@@ -293,4 +294,11 @@ func TestSchedulerKubeClientDeleteUIDPrecondition(t *testing.T) {
 		err := kubeClient.Delete(t.Context(), pod)
 		assert.Assert(t, apierrors.IsConflict(err), "expected Conflict error, got: %v", err)
 	})
+}
+
+func TestKubeClientMock_SetClientSet(t *testing.T) {
+	clientSet := fake.NewClientset()
+	kubeClient := NewKubeClientMock(false)
+	kubeClient.SetClientSet(clientSet)
+	assert.Equal(t, kubeClient.GetClientSet(), clientSet)
 }
