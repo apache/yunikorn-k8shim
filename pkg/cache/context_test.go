@@ -2971,6 +2971,49 @@ func TestDRAPluginCallsDoNotBlockOtherPods(t *testing.T) {
 	}
 }
 
+func TestReserveAndPreBindNotFound(t *testing.T) {
+	apiProvider := client.NewMockedAPIProvider(false)
+	schedulerCache := external.NewSchedulerCache(apiProvider.GetAPIs())
+	schedulerCache.UpdateNode(nodeForTest(fakeNodeName, "10G", "10"))
+	pod := newDRATestPod("dra-pod", "dra-uid")
+	schedulerCache.UpdatePod(pod)
+	pm := NewMockPredicateManager(false, false, false, false, false)
+	var calls int
+	pm.prepareFn = func(*v1.Pod, *framework.NodeInfo) { calls++ }
+	pm.reserveFn = func(*v1.Pod, *framework.CycleState, string) { calls++ }
+	pm.preBindFn = func(*v1.Pod, *framework.CycleState, string) { calls++ }
+	pm.unreserveFn = func(*v1.Pod, *framework.CycleState, string) { calls++ }
+	ctx, _ := initContextWithMockedPredicateManager(apiProvider, pm, schedulerCache)
+	ctx.Stop()
+
+	tests := []struct {
+		name     string
+		podUID   string
+		nodeName string
+		err      error
+	}{
+		{name: "pod not found", podUID: "unknown", nodeName: fakeNodeName, err: ErrorPodNotFound},
+		{name: "node not found", podUID: string(pod.UID), nodeName: "unknown", err: ErrorNodeNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls = 0
+			cycleState, err := ctx.reserve(tt.podUID, tt.nodeName)
+			assert.ErrorIs(t, err, tt.err, "unexpected reserve error")
+			assert.Assert(t, cycleState == nil, "reserve should return no cycle state")
+			err = ctx.preBind(tt.podUID, framework.NewCycleState(), tt.nodeName)
+			assert.ErrorIs(t, err, tt.err, "unexpected preBind error")
+			assert.Equal(t, calls, 0, "no plugin should run")
+		})
+	}
+	t.Run("cycle state not found", func(t *testing.T) {
+		calls = 0
+		err := ctx.preBind(string(pod.UID), nil, fakeNodeName)
+		assert.ErrorIs(t, err, ErrorCycleStateNotFound, "unexpected preBind error")
+		assert.Equal(t, calls, 0, "no plugin should run")
+	})
+}
+
 func waitForNodeAcceptedEvent(recorder *k8sEvents.FakeRecorder) error {
 	// fetch the "node accepted" event
 	err := utils.WaitForCondition(func() bool {
