@@ -46,7 +46,6 @@ import (
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 
 	"github.com/apache/yunikorn-k8shim/pkg/cache/external"
 	"github.com/apache/yunikorn-k8shim/pkg/client"
@@ -127,11 +126,6 @@ func initContextWithMockedPredicateManager(apis *client.MockedAPIProvider, pm pr
 	context.predManager = pm
 	context.schedulerCache = cache
 	return context, apis
-}
-
-func setVolumeBinder(ctx *Context, binder volumebinding.SchedulerVolumeBinder) {
-	mockedAPI := ctx.apiProvider.(*client.MockedAPIProvider) //nolint:errcheck
-	mockedAPI.SetVolumeBinder(binder)
 }
 
 func newPodHelper(name, namespace, podUID, nodeName string, appID string, podPhase v1.PodPhase) *v1.Pod {
@@ -2737,87 +2731,20 @@ func TestTaskRemoveOnCompletion(t *testing.T) {
 }
 
 func TestAssumePod(t *testing.T) {
-	context := initAssumePodTest(test.NewVolumeBinderMock())
+	context := initAssumePodTest()
 	defer dispatcher.UnregisterAllEventHandlers()
 	defer dispatcher.Stop()
 
 	err := context.AssumePod(pod1UID, fakeNodeName)
 	assert.NilError(t, err)
-	assert.Assert(t, context.schedulerCache.ArePodVolumesAllBound(pod1UID))
 	assumedPod := context.schedulerCache.GetPod(pod1UID)
 	assert.Assert(t, assumedPod != nil, "pod not found in cache")
 	assert.Equal(t, assumedPod.Spec.NodeName, fakeNodeName)
 	assert.Assert(t, context.schedulerCache.IsAssumedPod(pod1UID))
 }
 
-func TestAssumePod_GetPodVolumeClaimsError(t *testing.T) {
-	binder := test.NewVolumeBinderMock()
-	const errMsg = "error getting volume claims"
-	binder.EnableVolumeClaimsError(errMsg)
-	context := initAssumePodTest(binder)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-
-	err := context.AssumePod(pod1UID, fakeNodeName)
-	assert.Error(t, err, errMsg)
-	assert.Assert(t, !context.schedulerCache.IsAssumedPod(pod1UID))
-	podInCache := context.schedulerCache.GetPod(pod1UID)
-	assert.Assert(t, podInCache != nil, "pod not found in cache")
-	assert.Equal(t, podInCache.Spec.NodeName, "", "NodeName in pod spec was set unexpectedly")
-}
-
-func TestAssumePod_FindPodVolumesError(t *testing.T) {
-	binder := test.NewVolumeBinderMock()
-	const errMsg = "error getting pod volumes"
-	binder.EnableFindPodVolumesError(errMsg)
-	context := initAssumePodTest(binder)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-
-	err := context.AssumePod(pod1UID, fakeNodeName)
-	assert.Error(t, err, errMsg)
-	assert.Assert(t, !context.schedulerCache.IsAssumedPod(pod1UID))
-	podInCache := context.schedulerCache.GetPod(pod1UID)
-	assert.Assert(t, podInCache != nil, "pod not found in cache")
-	assert.Equal(t, podInCache.Spec.NodeName, "", "NodeName in pod spec was set unexpectedly")
-}
-
-func TestAssumePod_ConflictingVolumes(t *testing.T) {
-	binder := test.NewVolumeBinderMock()
-	binder.SetConflictReasons("reason1", "reason2")
-	context := initAssumePodTest(binder)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-
-	err := context.AssumePod(pod1UID, fakeNodeName)
-	assert.Error(t, err, "pod pod1 has conflicting volume claims: reason1, reason2")
-	assert.Assert(t, !context.schedulerCache.IsAssumedPod(pod1UID))
-	podInCache := context.schedulerCache.GetPod(pod1UID)
-	assert.Assert(t, podInCache != nil, "pod not found in cache")
-	assert.Equal(t, podInCache.Spec.NodeName, "", "NodeName in pod spec was set unexpectedly")
-}
-
-func TestAssumePod_AssumePodVolumesError(t *testing.T) {
-	binder := test.NewVolumeBinderMock()
-	const errMsg = "error assuming pod volumes"
-	binder.SetAssumePodVolumesError(errMsg)
-	binder.SetPodVolumes(&volumebinding.PodVolumes{})
-	context := initAssumePodTest(binder)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-
-	err := context.AssumePod(pod1UID, fakeNodeName)
-	assert.Error(t, err, errMsg)
-	assert.Assert(t, !context.schedulerCache.IsAssumedPod(pod1UID))
-	podInCache := context.schedulerCache.GetPod(pod1UID)
-	assert.Assert(t, podInCache != nil, "pod not found in cache")
-	assert.Equal(t, podInCache.Spec.NodeName, "", "NodeName in pod spec was set unexpectedly")
-	context.revertPodVolumeAssumptions(pod1UID)
-	assert.Equal(t, binder.RevertCalledCount(), 0, "no volumes should be kept")
-}
-
 func TestAssumePod_PodNotFound(t *testing.T) {
-	context := initAssumePodTest(nil)
+	context := initAssumePodTest()
 	defer dispatcher.UnregisterAllEventHandlers()
 	defer dispatcher.Stop()
 
@@ -2829,24 +2756,8 @@ func TestAssumePod_PodNotFound(t *testing.T) {
 	assert.Equal(t, podInCache.Spec.NodeName, "", "NodeName in pod spec was set unexpectedly")
 }
 
-func TestAssumePod_VolumesNotFullyBound(t *testing.T) {
-	binder := test.NewVolumeBinderMock()
-	binder.SetAllBound(false)
-	context := initAssumePodTest(binder)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-
-	err := context.AssumePod(pod1UID, fakeNodeName)
-	assert.NilError(t, err)
-	assert.Assert(t, !context.schedulerCache.ArePodVolumesAllBound(pod1UID), "volumes should not be reported as fully bound")
-	assumedPod := context.schedulerCache.GetPod(pod1UID)
-	assert.Assert(t, assumedPod != nil, "pod not found in cache")
-	assert.Equal(t, assumedPod.Spec.NodeName, fakeNodeName)
-	assert.Assert(t, context.schedulerCache.IsAssumedPod(pod1UID))
-}
-
 func TestAssumePod_NodeNotFound(t *testing.T) {
-	context := initAssumePodTest(test.NewVolumeBinderMock())
+	context := initAssumePodTest()
 	defer dispatcher.UnregisterAllEventHandlers()
 	defer dispatcher.Stop()
 
@@ -2951,11 +2862,8 @@ func TestOriginatorPodAfterRestart(t *testing.T) {
 	assert.Equal(t, len(app.GetAllocatedTasks()), 0)
 }
 
-func initAssumePodTest(binder *test.VolumeBinderMock) *Context {
+func initAssumePodTest() *Context {
 	context, apiProvider := initContextAndAPIProviderForTest()
-	if binder != nil {
-		setVolumeBinder(context, binder)
-	}
 	dispatcher.Start()
 	dispatcher.RegisterEventHandler("TestAppHandler", dispatcher.EventTypeApp, context.ApplicationEventHandler())
 	dispatcher.RegisterEventHandler("TestTaskHandler", dispatcher.EventTypeTask, context.TaskEventHandler())
@@ -2990,75 +2898,17 @@ func initAssumePodTest(binder *test.VolumeBinderMock) *Context {
 	return context
 }
 
-func TestRevertPodVolumeAssumptions(t *testing.T) {
-	revert := func(ctx *Context) { ctx.revertPodVolumeAssumptions(pod1UID) }
-	deletePod := func(ctx *Context) { ctx.DeletePod(ctx.schedulerCache.GetPod(pod1UID)) }
-	terminatePod := func(ctx *Context) {
-		ctx.UpdatePod(nil, newPodHelper(podName1, namespace, pod1UID, "", appID, v1.PodFailed))
-	}
-	forgetAndRevert := func(ctx *Context) {
-		ctx.ForgetPod(pod1UID)
-		revert(ctx)
-	}
-	tests := []struct {
-		name       string
-		assume     bool
-		allBound   bool
-		action     func(ctx *Context)
-		removesPod bool
-		reverts    int
-	}{
-		{name: "volumes assumed", assume: true, action: revert, reverts: 1},
-		{name: "volumes all bound", assume: true, allBound: true, action: revert},
-		{name: "pod not assumed", action: revert},
-		{name: "pod forgotten", assume: true, action: forgetAndRevert, reverts: 1},
-		{name: "pod deleted", assume: true, action: deletePod, removesPod: true, reverts: 1},
-		{name: "pod terminated", assume: true, action: terminatePod, removesPod: true, reverts: 1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			podVolumes := &volumebinding.PodVolumes{}
-			binder := test.NewVolumeBinderMock()
-			binder.SetAllBound(tt.allBound)
-			binder.SetPodVolumes(podVolumes)
-			context := initAssumePodTest(binder)
-			defer dispatcher.UnregisterAllEventHandlers()
-			defer dispatcher.Stop()
-			appTask := context.getTask(appID, pod1UID)
-
-			if tt.assume {
-				assert.NilError(t, context.AssumePod(pod1UID, fakeNodeName))
-			}
-			// a new lookup would return other volumes
-			binder.SetPodVolumes(&volumebinding.PodVolumes{})
-			podRemoved := false
-			binder.MockRevertAssumedPodVolumesFn(func() { podRemoved = context.schedulerCache.GetPod(pod1UID) == nil })
-			tt.action(context)
-			assert.Equal(t, binder.RevertCalledCount(), tt.reverts)
-			if tt.reverts > 0 {
-				assert.Equal(t, binder.RevertedPodVolumes(), podVolumes, "should revert the volumes AssumePod assumed")
-				// a bind that finds the volumes gone checks for the pod
-				assert.Equal(t, podRemoved, tt.removesPod, "pod removed before the revert")
-			}
-			// nothing left to revert
-			revert(context)
-			assert.Equal(t, binder.RevertCalledCount(), tt.reverts)
-			if tt.removesPod {
-				// consume CompleteTask before stopping the dispatcher so it cannot reach the next test
-				err := utils.WaitForCondition(func() bool { return appTask.GetTaskState() == TaskStates().Completed }, 10*time.Millisecond, time.Second)
-				assert.NilError(t, err, "CompleteTask was not handled")
-			}
-		})
-	}
-}
-
 func TestDRAPluginCallsDoNotBlockOtherPods(t *testing.T) {
 	tests := []struct {
 		name string
 		call func(ctx *Context, pod *v1.Pod, cycleState *framework.CycleState)
 	}{
-		{name: "reserve", call: func(ctx *Context, pod *v1.Pod, _ *framework.CycleState) { ctx.reserve(string(pod.UID), fakeNodeName) }},
-		{name: "prebind", call: func(ctx *Context, pod *v1.Pod, _ *framework.CycleState) { ctx.preBind(string(pod.UID), fakeNodeName) }},
+		{name: "reserve", call: func(ctx *Context, pod *v1.Pod, _ *framework.CycleState) {
+			ctx.reserve(string(pod.UID), fakeNodeName) //nolint:errcheck // the plugin call is checked, not its result
+		}},
+		{name: "prebind", call: func(ctx *Context, pod *v1.Pod, cycleState *framework.CycleState) {
+			ctx.preBind(string(pod.UID), cycleState, fakeNodeName) //nolint:errcheck // the plugin call is checked, not its result
+		}},
 		{name: "unreserve", call: func(ctx *Context, pod *v1.Pod, cycleState *framework.CycleState) {
 			ctx.unreserve(pod, cycleState, fakeNodeName)
 		}},
@@ -3075,6 +2925,7 @@ func TestDRAPluginCallsDoNotBlockOtherPods(t *testing.T) {
 			cycleState := framework.NewCycleState()
 			schedulerCache.StoreCycleState(pod, cycleState)
 			pm := NewMockPredicateManager(false, false, false, false, false)
+			pm.prepared = cycleState
 			ctx, _ := initContextWithMockedPredicateManager(apiProvider, pm, schedulerCache)
 			ctx.Stop()
 
@@ -3118,6 +2969,49 @@ func TestDRAPluginCallsDoNotBlockOtherPods(t *testing.T) {
 			assert.Assert(t, !wrongArgs.Load(), "the plugin should get the pod, cycle state and node")
 		})
 	}
+}
+
+func TestReserveAndPreBindNotFound(t *testing.T) {
+	apiProvider := client.NewMockedAPIProvider(false)
+	schedulerCache := external.NewSchedulerCache(apiProvider.GetAPIs())
+	schedulerCache.UpdateNode(nodeForTest(fakeNodeName, "10G", "10"))
+	pod := newDRATestPod("dra-pod", "dra-uid")
+	schedulerCache.UpdatePod(pod)
+	pm := NewMockPredicateManager(false, false, false, false, false)
+	var calls int
+	pm.prepareFn = func(*v1.Pod, *framework.NodeInfo) { calls++ }
+	pm.reserveFn = func(*v1.Pod, *framework.CycleState, string) { calls++ }
+	pm.preBindFn = func(*v1.Pod, *framework.CycleState, string) { calls++ }
+	pm.unreserveFn = func(*v1.Pod, *framework.CycleState, string) { calls++ }
+	ctx, _ := initContextWithMockedPredicateManager(apiProvider, pm, schedulerCache)
+	ctx.Stop()
+
+	tests := []struct {
+		name     string
+		podUID   string
+		nodeName string
+		err      error
+	}{
+		{name: "pod not found", podUID: "unknown", nodeName: fakeNodeName, err: ErrorPodNotFound},
+		{name: "node not found", podUID: string(pod.UID), nodeName: "unknown", err: ErrorNodeNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls = 0
+			cycleState, err := ctx.reserve(tt.podUID, tt.nodeName)
+			assert.ErrorIs(t, err, tt.err, "unexpected reserve error")
+			assert.Assert(t, cycleState == nil, "reserve should return no cycle state")
+			err = ctx.preBind(tt.podUID, framework.NewCycleState(), tt.nodeName)
+			assert.ErrorIs(t, err, tt.err, "unexpected preBind error")
+			assert.Equal(t, calls, 0, "no plugin should run")
+		})
+	}
+	t.Run("cycle state not found", func(t *testing.T) {
+		calls = 0
+		err := ctx.preBind(string(pod.UID), nil, fakeNodeName)
+		assert.ErrorIs(t, err, ErrorCycleStateNotFound, "unexpected preBind error")
+		assert.Equal(t, calls, 0, "no plugin should run")
+	})
 }
 
 func waitForNodeAcceptedEvent(recorder *k8sEvents.FakeRecorder) error {

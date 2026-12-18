@@ -196,6 +196,13 @@ func (c *KubeClientMock) GetClientSet() kubernetes.Interface {
 	return c.clientSet
 }
 
+// SetClientSet replaces the clientset, so that the API writes reach the informers of a test.
+func (c *KubeClientMock) SetClientSet(clientSet kubernetes.Interface) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.clientSet = clientSet
+}
+
 func (c *KubeClientMock) GetConfigs() *rest.Config {
 	c.lock.RLock()
 	defer c.lock.RUnlock()

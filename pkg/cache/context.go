@@ -46,7 +46,6 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 	"k8s.io/kubernetes/pkg/scheduler/util/assumecache"
 
 	schedulercache "github.com/apache/yunikorn-k8shim/pkg/cache/external"
@@ -104,10 +103,9 @@ func NewContext(apis client.APIProvider) *Context {
 // NewContextWithBootstrapConfigMaps creates a new context for the scheduler using configuration bootstrapped from Kubernetes ConfigMaps
 func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigMaps []*v1.ConfigMap) *Context {
 	// create the context note that order is important:
-	// volumebinder needs the informers
-	// the cache needs informers and volumebinder
+	// the cache needs the informers
 	// nodecontroller needs the cache
-	// predictor need the cache, volumebinder and informers
+	// predictor needs the cache and the informers
 	ctx := &Context{
 		applications:            make(map[string]*Application),
 		apiProvider:             apis,
@@ -146,6 +144,8 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 	config, err := predicates.DefaultConfig()
 	if err != nil {
 		log.Log(log.ShimContext).Error("unable to create the predicates config", zap.Error(err))
+	} else {
+		predicates.SetVolumeBindTimeout(config, schedulerconf.GetSchedulerConf().VolumeBindTimeout)
 	}
 	ctx.predManager = predicates.NewPredicateManager(support.NewFrameworkHandle(sharedLister, informerFactory, clientSet, csiManager, sharedDRAManager), plugins.NewInTreeRegistry(), config)
 	return ctx
@@ -395,7 +395,6 @@ func (ctx *Context) updateYuniKornPod(appID string, oldPod, pod *v1.Pod) {
 		ctx.notifyTaskComplete(app, taskID)
 		log.Log(log.ShimContext).Debug("Request to update terminated pod, removing from cache", zap.String("podName", pod.Name))
 		ctx.schedulerCache.RemovePod(pod)
-		ctx.revertPodVolumeAssumptions(taskID)
 		return
 	}
 
@@ -545,10 +544,7 @@ func (ctx *Context) deleteYuniKornPod(pod *v1.Pod) {
 	}
 
 	log.Log(log.ShimContext).Debug("removing pod from cache", zap.String("podName", pod.Name))
-	// remove the pod first: a bind that finds its volumes gone checks for the pod
 	ctx.schedulerCache.RemovePod(pod)
-	// no rollback runs if CompleteTask comes before TaskAllocated
-	ctx.revertPodVolumeAssumptions(string(pod.UID))
 }
 
 func (ctx *Context) deleteForeignPod(pod *v1.Pod) {
@@ -908,142 +904,65 @@ func (ctx *Context) doPluginRequisiteChecks(name, node string) (*v1.Pod, *framew
 
 // reserve Scheduling Cycle - reserve the node for binding process
 // Unreserve needs the cycle state passed to the plugins, so it is returned even on failure; nil if they did not run.
-// Lock free call: the plugins do not read the cache.
-// Reserve when used via the plugin will change the passed in pod. Although the context and cache are not
-// read or written the pod itself changes. The task lock preventing pod changes must be held
-func (ctx *Context) reserve(name, node string) (*framework.CycleState, bool) {
-	pod, _, cycleState, err := ctx.doPluginRequisiteChecks(name, node)
-	if err != nil {
-		log.Log(log.ShimContext).Error("reserve failed",
-			zap.Error(err),
-			zap.String("pod", name),
-			zap.String("node", node))
-		return nil, false
+// The cache is read locked only to prepare the cycle state: the Reserve plugins do not read the cache.
+// Reserve when used via the plugin will change the passed in pod. The task lock preventing pod changes must be held
+func (ctx *Context) reserve(name, node string) (*framework.CycleState, error) {
+	pod := ctx.schedulerCache.GetPod(name)
+	targetNode := ctx.schedulerCache.GetNode(node)
+	var cycleState *framework.CycleState
+	var err error
+	switch {
+	case pod == nil:
+		err = ErrorPodNotFound
+	case targetNode == nil:
+		err = ErrorNodeNotFound
+	default:
+		ctx.schedulerCache.LockForReads()
+		cycleState, err = ctx.predManager.PrepareReserve(pod, targetNode)
+		ctx.schedulerCache.UnlockForReads()
+		if err == nil {
+			if err = ctx.predManager.Reserve(pod, cycleState, node); err == nil {
+				return cycleState, nil
+			}
+		}
 	}
-	err = ctx.predManager.Reserve(pod, cycleState, node)
-	if err != nil {
-		log.Log(log.ShimContext).Error("reserve failed",
-			zap.String("pod", name),
-			zap.String("node", node),
-			zap.Error(err))
-		return cycleState, false
-	}
-	return cycleState, true
+	log.Log(log.ShimContext).Error("reserve failed",
+		zap.String("pod", name),
+		zap.String("node", node),
+		zap.Error(err))
+	return cycleState, err
 }
 
-// preBind Binding Cycle - preBind the node for binding process
+// preBind Binding Cycle - preBind the node for binding process, with the cycle state of the Reserve
 // Lock free call: the plugins do not read the cache.
 // PreBind when used via the plugin will change the passed in pod. Although the context and cache are not
 // read or written the pod itself changes. The task lock preventing pod changes must be held
-func (ctx *Context) preBind(name, node string) bool {
-	pod, _, cycleState, err := ctx.doPluginRequisiteChecks(name, node)
+func (ctx *Context) preBind(name string, cycleState *framework.CycleState, node string) error {
+	var err error
+	pod := ctx.schedulerCache.GetPod(name)
+	switch {
+	case cycleState == nil:
+		err = ErrorCycleStateNotFound
+	case pod == nil:
+		err = ErrorPodNotFound
+	case ctx.schedulerCache.GetNode(node) == nil:
+		err = ErrorNodeNotFound
+	default:
+		err = ctx.predManager.PreBind(pod, cycleState, node)
+	}
 	if err != nil {
 		log.Log(log.ShimContext).Error("prebind failed",
 			zap.String("pod", name),
 			zap.String("node", node),
 			zap.Error(err))
-		return false
 	}
-	err = ctx.predManager.PreBind(pod, cycleState, node)
-	if err != nil {
-		log.Log(log.ShimContext).Error("prebind failed",
-			zap.String("pod", name),
-			zap.String("node", node),
-			zap.Error(err))
-		return false
-	}
-	return true
+	return err
 }
 
 // unreserve Scheduling or Binding Cycle - unreserve the node to clear out the binding work
 // Lock free call: the plugins do not read the cache.
 func (ctx *Context) unreserve(pod *v1.Pod, cycleState *framework.CycleState, node string) {
 	ctx.predManager.Unreserve(pod, cycleState, node)
-}
-
-// call volume binder to bind pod volumes if necessary,
-// internally, volume binder maintains a cache (podBindingCache) for pod volumes,
-// and before calling this, they should have been updated by FindPodVolumes and AssumePodVolumes.
-func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
-	podKey := string(pod.UID)
-	// the assumePodVolumes was done in scheduler-core, because these assumed pods are cached
-	// during scheduling process as they have directly impact to other scheduling processes.
-	// when assumePodVolumes was called, we caches the value if all pod volumes are bound in schedulerCache,
-	// then here we just need to retrieve that value from cache, to skip bindings if volumes are already bound.
-	if assumedPod := ctx.schedulerCache.GetPod(podKey); assumedPod != nil {
-		if ctx.schedulerCache.ArePodVolumesAllBound(podKey) {
-			log.Log(log.ShimContext).Info("Binding Pod Volumes skipped: all volumes already bound",
-				zap.String("podName", pod.Name))
-		} else {
-			log.Log(log.ShimContext).Info("Binding Pod Volumes", zap.String("podName", pod.Name))
-
-			// retrieve the volume claims
-			podVolumeClaims, err := ctx.apiProvider.GetAPIs().VolumeBinder.GetPodVolumeClaims(ctx.klogger, pod)
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to get pod volume claims",
-					zap.String("podName", assumedPod.Name),
-					zap.Error(err))
-				return err
-			}
-
-			// get node information
-			node, err := ctx.schedulerCache.GetNodeInfo(assumedPod.Spec.NodeName)
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to get node info",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", assumedPod.Spec.NodeName),
-					zap.Error(err))
-				return err
-			}
-
-			// retrieve volumes
-			volumes, reasons, err := ctx.apiProvider.GetAPIs().VolumeBinder.FindPodVolumes(ctx.klogger, pod, podVolumeClaims, node)
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to find pod volumes",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", assumedPod.Spec.NodeName),
-					zap.Error(err))
-				return err
-			}
-			if len(reasons) > 0 {
-				sReasons := make([]string, 0)
-				for _, reason := range reasons {
-					sReasons = append(sReasons, string(reason))
-				}
-				sReason := strings.Join(sReasons, ", ")
-				err = fmt.Errorf("pod %s has conflicting volume claims: %s", pod.Name, sReason)
-				log.Log(log.ShimContext).Error("Pod has conflicting volume claims",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", assumedPod.Spec.NodeName),
-					zap.Error(err))
-				return err
-			}
-			if volumes.StaticBindings == nil {
-				// convert nil to empty array
-				volumes.StaticBindings = make([]*volumebinding.BindingInfo, 0)
-			}
-			if volumes.DynamicProvisions == nil {
-				// convert nil to empty array
-				volumes.DynamicProvisions = make([]*volumebinding.DynamicProvision, 0)
-			}
-			// BindPodVolumes reverts what it does not write; the informer replaces what it writes
-			stored := ctx.schedulerCache.DeletePodVolumes(podKey)
-			if stored == nil && ctx.schedulerCache.GetPod(podKey) == nil {
-				// the pod was removed during the bind; the prefix stops the retries
-				return fmt.Errorf("binding volumes: pod %s was removed", pod.Name)
-			}
-			err = ctx.apiProvider.GetAPIs().VolumeBinder.BindPodVolumes(context.Background(), assumedPod, volumes)
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to bind pod volumes",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", assumedPod.Spec.NodeName),
-					zap.Int("dynamicProvisions", len(volumes.DynamicProvisions)),
-					zap.Int("staticBindings", len(volumes.StaticBindings)))
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // assume a pod will be running on a node, in scheduler, we maintain
@@ -1060,53 +979,9 @@ func (ctx *Context) AssumePod(name, node string) error {
 		// race when some other go-routines accessing it in parallel.
 		if targetNode := ctx.schedulerCache.GetNode(node); targetNode != nil {
 			assumedPod := pod.DeepCopy()
-			// assume pod volumes, this will update bindings info in cache
-			// assume pod volumes before assuming the pod
-			// this will update scheduler cache with essential PV/PVC binding info
-			var allBound bool
-			var err error
-			// retrieve the volume claims
-			podVolumeClaims, err := ctx.apiProvider.GetAPIs().VolumeBinder.GetPodVolumeClaims(ctx.klogger, pod)
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to get pod volume claims",
-					zap.String("podName", assumedPod.Name),
-					zap.Error(err))
-				return err
-			}
-
-			// retrieve volumes
-			volumes, reasons, err := ctx.apiProvider.GetAPIs().VolumeBinder.FindPodVolumes(ctx.klogger, pod, podVolumeClaims, targetNode.Node())
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to find pod volumes",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", node),
-					zap.Error(err))
-				return err
-			}
-			if len(reasons) > 0 {
-				sReasons := make([]string, len(reasons))
-				for i, reason := range reasons {
-					sReasons[i] = string(reason)
-				}
-				sReason := strings.Join(sReasons, ", ")
-				err = fmt.Errorf("pod %s has conflicting volume claims: %s", pod.Name, sReason)
-				log.Log(log.ShimContext).Error("Pod has conflicting volume claims",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", node),
-					zap.Error(err))
-				return err
-			}
-			allBound, err = ctx.apiProvider.GetAPIs().VolumeBinder.AssumePodVolumes(ctx.klogger, pod, node, volumes)
-			if err != nil {
-				return err
-			}
-			if !allBound {
-				ctx.schedulerCache.StorePodVolumes(string(pod.UID), volumes)
-			}
-
 			// assign the node name for pod
 			assumedPod.Spec.NodeName = node
-			ctx.schedulerCache.AssumePod(assumedPod, allBound)
+			ctx.schedulerCache.AssumePod(assumedPod)
 			return nil
 		}
 	}
@@ -1124,15 +999,6 @@ func (ctx *Context) ForgetPod(name string) {
 		return
 	}
 	log.Log(log.ShimContext).Debug("unable to forget pod: not found in cache", zap.String("pod", name))
-}
-
-// revertPodVolumeAssumptions reverts the PV/PVC assumptions AssumePod made for the pod, if any are left.
-// It takes no context lock, and needs neither the pod nor the node in the cache.
-func (ctx *Context) revertPodVolumeAssumptions(podUID string) {
-	if podVolumes := ctx.schedulerCache.DeletePodVolumes(podUID); podVolumes != nil {
-		ctx.apiProvider.GetAPIs().VolumeBinder.RevertAssumedPodVolumes(podVolumes)
-		log.Log(log.ShimContext).Info("reverted assumed pod volumes", zap.String("podUID", podUID))
-	}
 }
 
 func (ctx *Context) notifyTaskComplete(app *Application, taskID string) {
