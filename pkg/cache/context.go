@@ -873,11 +873,16 @@ func (ctx *Context) IsPodFitNodeViaPreemption(name, node string, allocations []s
 	defer ctx.schedulerCache.UnlockForReads()
 
 	// check predicates for a match
-	var index int
-	if index, pluginErrors = ctx.predManager.PreemptionFilter(pod, targetNode, cycleState, victims, startIndex); index != -1 {
+	index, victimPods, pluginErrors := ctx.predManager.PreemptionFilter(pod, targetNode, cycleState, victims, startIndex)
+	if index != -1 {
+		victimKeys := make([]string, len(victimPods))
+		for i, v := range victimPods {
+			victimKeys[i] = string(v.UID)
+		}
 		return &si.PreemptionPredicatesResponse{
-			Success: true,
-			Index:   int32(index), // nolint:gosec
+			Success:              true,
+			Index:                int32(index), // nolint:gosec
+			VictimAllocationKeys: victimKeys,
 		}
 	}
 	return &si.PreemptionPredicatesResponse{
