@@ -330,9 +330,10 @@ func TestValidateConfigMapInvalidConfig(t *testing.T) {
 func TestValidateConfigMapWrongRequest(t *testing.T) {
 	configmap := prepareConfigMap(ConfigData)
 	srv := serverMock(Failure)
-	defer srv.Close()
-	// the url is wrong, so the POST request will fail, and success will be assumed
-	controller := prepareController(t, srv.URL, "", "", "", "", false, true)
+	url := strings.Replace(srv.URL, "http://", "", 1)
+	// the mock is closed, so the POST request will fail, and success will be assumed
+	srv.Close()
+	controller := prepareController(t, url, "", "", "", "", false, true)
 	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
 	assert.NilError(t, err, "No error expected")
 }
