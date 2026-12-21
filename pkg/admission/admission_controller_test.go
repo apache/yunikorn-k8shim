@@ -50,6 +50,7 @@ const (
 	Success                 = responseMode(0)
 	Failure                 = responseMode(1)
 	Error                   = responseMode(2)
+	SuccessWithChecksum     = responseMode(3)
 	validUserInfoAnnotation = "{\"user\":\"test\",\"groups\":[\"devops\",\"system:authenticated\"]}"
 )
 
@@ -275,21 +276,6 @@ func TestUpdateSchedulerName(t *testing.T) {
 	}
 }
 
-func TestValidateConfigMapEmpty(t *testing.T) {
-	srv := serverMock(Success)
-	defer srv.Close()
-	// both server and url pattern contains http://, so we need to delete one
-	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	configmap := &v1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: constants.ConfigMapName,
-		},
-		Data: make(map[string]string),
-	}
-	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
-	assert.NilError(t, err, "unexpected error with missing config")
-}
-
 const ConfigData = `
 partitions:
   - name: default
@@ -302,77 +288,48 @@ partitions:
         submitacl: "*"
 `
 
-// Test for the case when the POST request is successful, and the config change is allowed.
-func TestValidateConfigMapValidConfig(t *testing.T) {
-	configmap := prepareConfigMap(ConfigData)
-	srv := serverMock(Success)
-	defer srv.Close()
-	// both server and url pattern contains http://, so we need to delete one
-	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
-	assert.NilError(t, err, "No error expected")
-}
-
-// Test for the case when the POST request is successful, but the config change is not allowed.
-func TestValidateConfigMapInvalidConfig(t *testing.T) {
-	configmap := prepareConfigMap(ConfigData)
-	srv := serverMock(Failure)
-	defer srv.Close()
-	// both server and url pattern contains http://, so we need to delete one
-	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
-	assert.Assert(t, err != nil, "error not found")
-	assert.Equal(t, "Invalid config", err.Error(),
-		"Other error returned than the expected one")
-}
-
-// Test for the case when the POST request fails
-func TestValidateConfigMapWrongRequest(t *testing.T) {
-	configmap := prepareConfigMap(ConfigData)
-	srv := serverMock(Failure)
-	url := strings.Replace(srv.URL, "http://", "", 1)
-	// the mock is closed, so the POST request will fail, and success will be assumed
-	srv.Close()
-	controller := prepareController(t, url, "", "", "", "", false, true)
-	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
-	assert.NilError(t, err, "No error expected")
-}
-
-// Test for the case of server error
-func TestValidateConfigMapServerError(t *testing.T) {
-	configmap := prepareConfigMap(ConfigData)
-	srv := serverMock(Error)
-	defer srv.Close()
-	// both server and url pattern contains http://, so we need to delete one
-	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
-	assert.NilError(t, err, "No error expected")
-}
-
-// Test for the case to check if validateConfigMap accepts a valid config response with checksum
-func TestValidateConfigMapValidConfigWithChecksum(t *testing.T) {
-	configmap := prepareConfigMap(ConfigData)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		resp := `{"allowed": true, "reason": "", "checksum": "ABC123", "checksumMatch": false}`
-		w.Write([]byte(resp)) //nolint:errcheck
-	}))
-	defer srv.Close()
-	// both server and url pattern contains http://, so we need to delete one
-	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap(schedulerconf.GetSchedulerNamespace(), configmap)
-	assert.NilError(t, err, "No error expected with checksum fields in response")
-}
-
-// Test that a configmap outside the scheduler namespace is not sent to the scheduler.
-func TestValidateConfigMapOtherNamespace(t *testing.T) {
-	configmap := prepareConfigMap(ConfigData)
-	srv := serverMock(Failure)
-	defer srv.Close()
-	// both server and url pattern contains http://, so we need to delete one
-	controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
-	err := controller.validateConfigMap("other", configmap)
-	assert.NilError(t, err, "configmap outside the scheduler namespace must not be validated")
+func TestValidateConfigMap(t *testing.T) {
+	ns := schedulerconf.GetSchedulerNamespace()
+	missingConfig := &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: constants.ConfigMapName,
+		},
+		Data: make(map[string]string),
+	}
+	tests := []struct {
+		name       string
+		namespace  string
+		configmap  *v1.ConfigMap
+		mode       responseMode
+		serverDown bool
+		wantErr    string
+	}{
+		{"missing config", ns, missingConfig, Success, false, ""},
+		{"valid config", ns, prepareConfigMap(ConfigData), Success, false, ""},
+		{"valid config with checksum", ns, prepareConfigMap(ConfigData), SuccessWithChecksum, false, ""},
+		{"invalid config", ns, prepareConfigMap(ConfigData), Failure, false, "Invalid config"},
+		{"scheduler unreachable", ns, prepareConfigMap(ConfigData), Failure, true, ""},
+		{"server error", ns, prepareConfigMap(ConfigData), Error, false, ""},
+		// the Failure mock would reject the config if the request reached it
+		{"configmap outside the scheduler namespace", "other", prepareConfigMap(ConfigData), Failure, false, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := serverMock(tt.mode)
+			defer srv.Close()
+			// both server and url pattern contains http://, so we need to delete one
+			controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
+			if tt.serverDown {
+				srv.Close()
+			}
+			err := controller.validateConfigMap(tt.namespace, tt.configmap)
+			if tt.wantErr == "" {
+				assert.NilError(t, err)
+			} else {
+				assert.Error(t, err, tt.wantErr)
+			}
+		})
+	}
 }
 
 // Test for the checksum fields returned by the scheduler validate-conf response
@@ -444,6 +401,8 @@ func serverMock(mode responseMode) *httptest.Server {
 		handler.HandleFunc("/ws/v1/validate-conf", failedResponseMock)
 	case Error:
 		handler.HandleFunc("/ws/v1/validate-conf", errorResponseMock)
+	case SuccessWithChecksum:
+		handler.HandleFunc("/ws/v1/validate-conf", successWithChecksumResponseMock)
 	}
 	srv := httptest.NewServer(handler)
 	return srv
@@ -455,6 +414,12 @@ func successResponseMock(w http.ResponseWriter, r *http.Request) {
 		"allowed": true,
 		"reason": ""
 		}`
+	w.Write([]byte(resp)) //nolint:errcheck
+}
+
+func successWithChecksumResponseMock(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(200)
+	resp := `{"allowed": true, "reason": "", "checksum": "ABC123", "checksumMatch": false}`
 	w.Write([]byte(resp)) //nolint:errcheck
 }
 
