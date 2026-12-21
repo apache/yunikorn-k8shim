@@ -21,6 +21,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,79 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
+
+func TestUpdateStatusGetFailureDoesNotPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		statusErr  *apierrors.StatusError
+		check      func(t *testing.T, err error)
+	}{
+		{
+			name:       "not found",
+			statusCode: http.StatusNotFound,
+			statusErr:  apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "pod-1"),
+			check: func(t *testing.T, err error) {
+				assert.Assert(t, apierrors.IsNotFound(err), "expected NotFound, got: %v", err)
+			},
+		},
+		{
+			name:       "internal server error",
+			statusCode: http.StatusInternalServerError,
+			statusErr:  apierrors.NewInternalError(fmt.Errorf("apiserver unavailable")),
+			check: func(t *testing.T, err error) {
+				assert.Assert(t, err != nil)
+				assert.Assert(t, !apierrors.IsNotFound(err))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			getCalls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				getCalls++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.statusCode)
+				assert.NilError(t, json.NewEncoder(w).Encode(&tc.statusErr.ErrStatus))
+			}))
+			t.Cleanup(server.Close)
+
+			kubeClient := SchedulerKubeClient{clientSet: kubernetes.NewForConfigOrDie(&rest.Config{Host: server.URL})}
+			pod := &v1.Pod{
+				ObjectMeta: apis.ObjectMeta{Name: "pod-1", Namespace: "default"},
+				Status: v1.PodStatus{
+					Phase: v1.PodPending,
+					Conditions: []v1.PodCondition{{
+						Type:   v1.PodScheduled,
+						Status: v1.ConditionFalse,
+						Reason: "Unschedulable",
+					}},
+				},
+			}
+
+			updated, err := kubeClient.UpdateStatus(context.Background(), pod)
+			tc.check(t, err)
+			assert.Equal(t, pod, updated, "on failure UpdateStatus should return the input pod")
+			assert.Equal(t, 1, getCalls, "Get failures must not be retried as conflicts")
+		})
+	}
+}
+
+func TestGetFailureDoesNotPanic(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		statusErr := apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "missing-pod")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		assert.NilError(t, json.NewEncoder(w).Encode(&statusErr.ErrStatus))
+	}))
+	t.Cleanup(server.Close)
+
+	kubeClient := SchedulerKubeClient{clientSet: kubernetes.NewForConfigOrDie(&rest.Config{Host: server.URL})}
+	pod, err := kubeClient.Get("default", "missing-pod")
+	assert.Assert(t, apierrors.IsNotFound(err), "expected NotFound, got: %v", err)
+	assert.Assert(t, pod == nil)
+}
 
 func TestUpdateStatusCancelledWhileAPIServerHangs(t *testing.T) {
 	for _, hangOn := range []string{http.MethodGet, http.MethodPut} {
