@@ -154,7 +154,7 @@ DOCKER_ARCH := amd64
 endif
 
 # shellcheck
-SHELLCHECK_VERSION=v0.9.0
+SHELLCHECK_VERSION=v0.12.0
 SHELLCHECK_PATH=${TOOLS_DIR}/shellcheck-$(SHELLCHECK_VERSION)
 SHELLCHECK_BIN=${SHELLCHECK_PATH}/shellcheck
 SHELLCHECK_ARCHIVE := shellcheck-$(SHELLCHECK_VERSION).$(OS).$(HOST_ARCH).tar.xz
@@ -170,7 +170,7 @@ endif
 export PATH := $(BASE_DIR)/$(SHELLCHECK_PATH):$(PATH)
 
 # golangci-lint
-GOLANGCI_LINT_VERSION=2.14.0
+GOLANGCI_LINT_VERSION=2.15.0
 GOLANGCI_LINT_PATH=$(TOOLS_DIR)/golangci-lint-v$(GOLANGCI_LINT_VERSION)
 GOLANGCI_LINT_BIN=$(GOLANGCI_LINT_PATH)/golangci-lint
 GOLANGCI_LINT_ARCHIVEBASE=golangci-lint-$(GOLANGCI_LINT_VERSION)-$(OS)-$(EXEC_ARCH)
@@ -190,7 +190,7 @@ KIND_BIN=$(KIND_PATH)/kind
 export PATH := $(BASE_DIR)/$(KIND_PATH):$(PATH)
 
 # helm
-HELM_VERSION=v3.12.1
+HELM_VERSION=v3.22.2
 HELM_PATH=$(TOOLS_DIR)/helm-$(HELM_VERSION)
 HELM_BIN=$(HELM_PATH)/helm
 HELM_ARCHIVE=helm-$(HELM_VERSION)-$(OS)-$(EXEC_ARCH).tar.gz
@@ -198,14 +198,13 @@ HELM_ARCHIVE_BASE=$(OS)-$(EXEC_ARCH)
 export PATH := $(BASE_DIR)/$(HELM_PATH):$(PATH)
 
 # spark
-export SPARK_VERSION=3.5.5-java17
-# sometimes the image is not available with $SPARK_VERSION, the minor version must match
-export SPARK_PYTHON_VERSION=3.4.0
+export SPARK_VERSION=3.5.10-java17
+export SPARK_PYTHON_VERSION=python3
 export SPARK_IMAGE=apache/spark:$(SPARK_VERSION)
-export SPARK_PYTHON_IMAGE=docker.io/apache/spark-py:v$(SPARK_PYTHON_VERSION)
+export SPARK_PYTHON_IMAGE=$(SPARK_IMAGE)-$(SPARK_PYTHON_VERSION)
 
 # go-licenses
-GO_LICENSES_VERSION=v1.6.0
+GO_LICENSES_VERSION=v2.0.1
 GO_LICENSES_PATH=$(TOOLS_DIR)/go-licenses-$(GO_LICENSES_VERSION)
 GO_LICENSES_BIN=$(GO_LICENSES_PATH)/go-licenses
 export PATH := $(BASE_DIR)/$(GO_LICENSES_PATH):$(PATH)
@@ -319,7 +318,7 @@ $(HELM_BIN):
 $(GO_LICENSES_BIN):
 	@echo "installing go-licenses $(GO_LICENSES_VERSION)"
 	@mkdir -p "$(GO_LICENSES_PATH)"
-	@GOBIN="$(BASE_DIR)/$(GO_LICENSES_PATH)" "$(GO)" install "github.com/google/go-licenses@$(GO_LICENSES_VERSION)"
+	@GOBIN="$(BASE_DIR)/$(GO_LICENSES_PATH)" "$(GO)" install "github.com/google/go-licenses/v2@$(GO_LICENSES_VERSION)"
 
 $(GINKGO_BIN):
 	@echo "installing ginkgo $(GINKGO_VERSION)"

@@ -37,6 +37,7 @@ import (
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
+	schedulerconf "github.com/apache/yunikorn-k8shim/pkg/conf"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/api"
 	siCommon "github.com/apache/yunikorn-scheduler-interface/lib/go/common"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
@@ -161,6 +162,36 @@ func TestRejectApplications(t *testing.T) {
 
 	cluster.waitAndAssertApplicationState(t, appID, cache.ApplicationStates().Running)
 	cluster.waitAndAssertTaskState(t, appID, "task0001", cache.TaskStates().Bound)
+}
+
+// The replacement pod arrives before the next scheduling cycle removes the Failed application.
+func TestRejectedApplicationReplacementPod(t *testing.T) {
+	cluster := MockScheduler{}
+	cluster.init()
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+
+	err := cluster.updateConfig(configData, nil)
+	assert.NilError(t, err, "update config failed")
+	err = cluster.addNode("test.host.01", map[string]string{}, 100000000, 10, 10)
+	assert.NilError(t, err)
+
+	appID := "app0001"
+	taskResource := common.NewResourceBuilder().
+		AddResource(siCommon.Memory, 10000000).
+		AddResource(siCommon.CPU, 1).
+		Build()
+	rejected := createTestPod("root.non_exist_queue", appID, "task0001", taskResource)
+	cluster.AddPod(rejected)
+	cluster.waitAndAssertApplicationState(t, appID, cache.ApplicationStates().Failed)
+
+	failed := rejected.DeepCopy()
+	failed.Status.Phase = v1.PodFailed
+	cluster.UpdatePod(rejected, failed)
+	cluster.AddPod(createTestPod("root.a", appID, "task0002", taskResource))
+
+	cluster.waitAndAssertApplicationState(t, appID, cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, appID, "task0002", cache.TaskStates().Bound)
 }
 
 func TestSchedulerRegistrationFailed(t *testing.T) {
@@ -608,6 +639,7 @@ partitions:
 	})
 
 	ykControlPlane := newForeignTestPod("yunikorn-scheduler", "node-1", 2, 2000, 0, "")
+	ykControlPlane.Namespace = schedulerconf.GetSchedulerConf().Namespace
 	ykControlPlane.Labels = map[string]string{constants.LabelApp: constants.YunikornPod}
 	optedOutForeign := newForeignTestPod("foreign-opted-out", "node-1", 6, 6000, 10, constants.False)
 	preemptableForeign := newForeignTestPod("foreign-preemptable", "node-1", 6, 6000, 10, "")
@@ -673,6 +705,109 @@ partitions:
 	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-preemptable", "node-1", false))
 	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-opted-out", "node-1", true))
 	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "yunikorn-scheduler", "node-1", true))
+}
+
+func TestForeignPodPreemption_YuniKornPodSkippedByCore(t *testing.T) {
+	const preemptionConfig = `
+partitions:
+  - name: default
+    queues:
+      - name: root
+        submitacl: "*"
+        queues:
+          - name: guaranteed
+            properties:
+              preemption.delay: 100ms
+            resources:
+              guaranteed:
+                memory: 12G
+                vcore: 12000
+              max:
+                memory: 32G
+                vcore: 32000
+`
+	cluster := MockScheduler{}
+	cluster.init()
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+
+	assert.NilError(t, cluster.updateConfig(preemptionConfig, nil), "update config failed")
+	addNode(&cluster, "node-1") // 16G memory, 16000m CPU
+	addNode(&cluster, "node-2") // 16G memory, 16000m CPU
+
+	var deletedPods atomic.Int32
+	var deletedPod atomic.Pointer[v1.Pod]
+	cluster.apiProvider.MockDeleteFn(func(pod *v1.Pod) error {
+		deletedPods.Add(1)
+		deletedPod.Store(pod)
+		go cluster.DeletePod(pod)
+		return nil
+	})
+
+	// node-1 is occupied solely by a YuniKorn control-plane pod (priority 0).
+	// Without AllocTypeNonPreemptable filtering in core, core would pick node-1's YuniKorn pod
+	// over node-2's opted-out foreign pod (priority 10), fail to delete it in the shim, and stall preemption.
+	ykControlPlane := newForeignTestPod("yunikorn-scheduler", "node-1", 12, 12000, 0, "")
+	ykControlPlane.Namespace = schedulerconf.GetSchedulerConf().Namespace
+	ykControlPlane.Labels = map[string]string{constants.LabelApp: constants.YunikornPod}
+	cluster.AddPod(ykControlPlane)
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "yunikorn-scheduler", "node-1", true))
+
+	coreNode1 := cluster.coreContext.Scheduler.GetClusterContext().GetNode("node-1", partitionName)
+	assert.Assert(t, coreNode1 != nil)
+	ykCoreAlloc := coreNode1.GetAllocation("yunikorn-scheduler")
+	assert.Assert(t, ykCoreAlloc != nil)
+	assert.Assert(t, !ykCoreAlloc.IsPreemptable(), "YuniKorn control-plane allocation must be marked non-preemptable in core")
+	assert.Equal(t, siCommon.AllocTypeNonPreemptable, ykCoreAlloc.GetTag(siCommon.Foreign))
+
+	// node-2 is occupied by a regular foreign pod that soft-opted out via annotation
+	optedOutForeign := newForeignTestPod("foreign-opted-out", "node-2", 12, 12000, 10, constants.False)
+	cluster.AddPod(optedOutForeign)
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-opted-out", "node-2", true))
+
+	highPrio := int32(100)
+	ykWorkload := &v1.Pod{
+		TypeMeta: apis.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+		ObjectMeta: apis.ObjectMeta{
+			Name:      "yk-preemptor-workload",
+			Namespace: "default",
+			UID:       types.UID("yk-preemptor-workload"),
+			Labels: map[string]string{
+				constants.LabelApplicationID: "app-preemptor-yk",
+				constants.LabelQueueName:     "root.guaranteed",
+			},
+		},
+		Spec: v1.PodSpec{
+			SchedulerName: constants.SchedulerName,
+			Priority:      &highPrio,
+			Containers: []v1.Container{
+				{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: *resource.NewScaledQuantity(8, resource.Giga),
+							v1.ResourceCPU:    *resource.NewMilliQuantity(8000, resource.DecimalSI),
+						},
+					},
+				},
+			},
+		},
+		Status: v1.PodStatus{Phase: v1.PodPending},
+	}
+	cluster.AddPod(ykWorkload)
+
+	err := utils.WaitForCondition(func() bool {
+		return deletedPod.Load() != nil
+	}, 50*time.Millisecond, 10*time.Second)
+	assert.NilError(t, err, "expected foreign-opted-out on node-2 to be preempted")
+	assert.Equal(t, int32(1), deletedPods.Load())
+	assert.Equal(t, "foreign-opted-out", deletedPod.Load().Name)
+	assert.Assert(t, !ykCoreAlloc.IsPreempted(), "YuniKorn control-plane allocation must never be marked preempted in core")
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "yunikorn-scheduler", "node-1", true))
+	assert.NilError(t, cluster.waitAndAssertForeignAllocationInCore(partitionName, "foreign-opted-out", "node-2", false))
+
+	cluster.waitAndAssertApplicationState(t, "app-preemptor-yk", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app-preemptor-yk", "yk-preemptor-workload", cache.TaskStates().Bound)
 }
 
 func TestSchedulingGates(t *testing.T) {
