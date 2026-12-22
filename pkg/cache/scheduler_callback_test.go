@@ -185,6 +185,74 @@ func TestUpdateAllocation_PlaceholderTask_AssumePodFails(t *testing.T) {
 	assert.Assert(t, assumePodErrorFound, "no event with reason 'AssumePodError' was recorded")
 }
 
+func TestUpdateAllocation_NewTask_PodOrNodeRemoved(t *testing.T) {
+	for name, tc := range map[string]struct {
+		placeholder bool
+		dra         bool
+		removeNode  bool
+		bound       bool
+	}{
+		"pod removed":                  {},
+		"DRA pod removed":              {dra: true},
+		"placeholder removed":          {placeholder: true},
+		"node removed":                 {removeNode: true},
+		"node removed for placeholder": {placeholder: true, removeNode: true},
+		"node removed for bound pod":   {bound: true, removeNode: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			callback, context := initCallbackTest(t, tc.bound, tc.placeholder)
+			defer dispatcher.UnregisterAllEventHandlers()
+			defer dispatcher.Stop()
+			task := context.getTask(appID, taskUID1)
+			task.application.sm.SetState(ApplicationStates().Running)
+			if tc.dra {
+				task.pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "gpu"}}
+			}
+			if tc.removeNode {
+				context.schedulerCache.RemoveNode(context.schedulerCache.GetNode(fakeNodeName).Node())
+			} else {
+				// as after the pod delete, before its CompleteTask is handled
+				context.schedulerCache.RemovePod(task.GetTaskPod())
+			}
+
+			var releases, rollbacks atomic.Int32
+			//nolint:errcheck
+			context.apiProvider.(*client.MockedAPIProvider).MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+				if request.Releases != nil {
+					for _, rel := range request.Releases.AllocationsToRelease {
+						switch rel.TerminationType {
+						case si.TerminationType_STOPPED_BY_RM:
+							releases.Add(1)
+						case si.TerminationType_SCHEDULING_FAILED_ON_RM:
+							rollbacks.Add(1)
+						}
+					}
+				}
+				return nil
+			})
+
+			start := time.Now()
+			err := callback.UpdateAllocation(&si.AllocationResponse{
+				New: []*si.Allocation{{ApplicationID: appID, AllocationKey: taskUID1, NodeID: fakeNodeName}},
+			})
+			assert.NilError(t, err, "error updating allocation")
+			assert.Assert(t, time.Since(start) < time.Second, "AssumePod should not be retried")
+			wantReleases, wantRollbacks := int32(1), int32(0)
+			switch {
+			case tc.bound:
+				wantReleases = 0
+			case tc.removeNode:
+				wantReleases, wantRollbacks = 0, 1
+			}
+			assert.Equal(t, wantReleases, releases.Load(), "a removed pod should be released")
+			assert.Equal(t, wantRollbacks, rollbacks.Load(), "only an unbound pod on a removed node should be rolled back")
+			if tc.bound {
+				assert.Equal(t, TaskStates().Bound, task.GetTaskState(), "a bound pod should stay on its node")
+			}
+		})
+	}
+}
+
 // TestUpdateAllocation_ContextCanceled_ProcessesRemainingBatch verifies that a
 // canceled stopCtx aborts AssumePod retries without dropping the rest of the
 // response.New batch or rolling back the already-canceled allocation.
