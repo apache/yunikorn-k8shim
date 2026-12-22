@@ -190,15 +190,17 @@ func TestUpdateAllocation_NewTask_PodOrNodeRemoved(t *testing.T) {
 		placeholder bool
 		dra         bool
 		removeNode  bool
+		bound       bool
 	}{
 		"pod removed":                  {},
 		"DRA pod removed":              {dra: true},
 		"placeholder removed":          {placeholder: true},
 		"node removed":                 {removeNode: true},
 		"node removed for placeholder": {placeholder: true, removeNode: true},
+		"node removed for bound pod":   {bound: true, removeNode: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			callback, context := initCallbackTest(t, false, tc.placeholder)
+			callback, context := initCallbackTest(t, tc.bound, tc.placeholder)
 			defer dispatcher.UnregisterAllEventHandlers()
 			defer dispatcher.Stop()
 			task := context.getTask(appID, taskUID1)
@@ -236,11 +238,17 @@ func TestUpdateAllocation_NewTask_PodOrNodeRemoved(t *testing.T) {
 			assert.NilError(t, err, "error updating allocation")
 			assert.Assert(t, time.Since(start) < time.Second, "AssumePod should not be retried")
 			wantReleases, wantRollbacks := int32(1), int32(0)
-			if tc.removeNode {
+			switch {
+			case tc.bound:
+				wantReleases = 0
+			case tc.removeNode:
 				wantReleases, wantRollbacks = 0, 1
 			}
 			assert.Equal(t, wantReleases, releases.Load(), "a removed pod should be released")
-			assert.Equal(t, wantRollbacks, rollbacks.Load(), "only a removed node should be rolled back")
+			assert.Equal(t, wantRollbacks, rollbacks.Load(), "only an unbound pod on a removed node should be rolled back")
+			if tc.bound {
+				assert.Equal(t, TaskStates().Bound, task.GetTaskState(), "a bound pod should stay on its node")
+			}
 		})
 	}
 }

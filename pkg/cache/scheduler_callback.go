@@ -109,6 +109,11 @@ func (callback *AsyncRMCallback) UpdateAllocation(response *si.AllocationRespons
 				task.releaseRemovedPod(task.pod, nil, alloc.NodeID, false)
 				continue
 			}
+			if errors.Is(err, errNodeRemoved) && utils.IsAssignedPod(task.GetTaskPod()) {
+				// a rollback would let the core place a bound pod on another node
+				task.MarkPreviouslyAllocated(alloc.AllocationKey, alloc.NodeID)
+				continue
+			}
 			if task.IsPlaceholder() && !errors.Is(err, errNodeRemoved) {
 				// Placeholder tasks do not have volume bindings, so AssumePod failure
 				// is unexpected and unrecoverable; wrap the error with context.
