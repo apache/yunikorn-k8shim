@@ -52,8 +52,8 @@ type PredicateManager interface {
 	// Returns the name of the predicate plugin that failed (may be empty) and any error encountered.
 	Filter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, allocate bool) (error error)
 	// PreemptionPredicates checks if a pod can be scheduled on the node by preempting victims.
-	// Returns the victim index that allows the pod to fit, or -1 if none.
-	PreemptionFilter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, victims []*v1.Pod, startIndex int) (index int, filterErrors map[string]int32)
+	// Returns the victim index that allows the pod to fit, or -1 if none, along with the minimal set of victim pods.
+	PreemptionFilter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, victims []*v1.Pod, startIndex int) (index int, victimPods []*v1.Pod, filterErrors map[string]int32)
 	// Reserve Binding cycle - Reserve the node
 	Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error
 	// PreBind Binding cycle - PreBind the node
@@ -77,10 +77,10 @@ type predicateManagerImpl struct {
 	sharedLister          fwk.SharedLister
 }
 
-func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, victims []*v1.Pod, startIndex int) (int, map[string]int32) {
+func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, victims []*v1.Pod, startIndex int) (int, []*v1.Pod, map[string]int32) {
 	ctx := context.Background()
 
-	// clone node so that we can modify it here for predicate checks
+	// clone node and cycleState so that tentative modifications during preemption checks do not mutate shared state
 	preemptingNode := node.Snapshot()
 
 	stateCopy := framework.NewCycleState()
@@ -91,33 +91,89 @@ func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.Nod
 	}
 
 	pluginErrors := make(map[string]int32)
+	finalVictims := make([]*v1.Pod, 0, len(victims))
 	// remove pods up through startIndex -- all of these are required to be removed to satisfy resource constraints
 	for i := 0; i < startIndex && i < len(victims); i++ {
-		if err := p.removePod(ctx, preemptingNode, stateCopy, pod, victims[i]); err != nil {
+		removed, err := p.removePod(ctx, preemptingNode, stateCopy, pod, victims[i])
+		if err != nil {
 			pluginErrors[err.Error()]++
-			return -1, pluginErrors
+			return -1, nil, pluginErrors
+		}
+		if removed {
+			finalVictims = append(finalVictims, victims[i])
 		}
 	}
 
-	// loop through remaining pods
+	// Phase 1: Forward search to find the upper bound index where predicates are satisfied
+	removed := make([]bool, len(victims))
+	maxIndex := -1
 	for i := startIndex; i < len(victims); i++ {
-		if err := p.removePod(ctx, preemptingNode, stateCopy, pod, victims[i]); err != nil {
+		wasRemoved, err := p.removePod(ctx, preemptingNode, stateCopy, pod, victims[i])
+		if err != nil {
 			pluginErrors[err.Error()]++
-			return -1, pluginErrors
+			return -1, nil, pluginErrors
+		}
+		removed[i] = wasRemoved
+		status := p.runFilterPlugins(ctx, *p.allocationFilters, stateCopy, pod, preemptingNode)
+		if status.IsSuccess() {
+			maxIndex = i
+			break
+		}
+		pluginErrors[status.Message()]++
+	}
+
+	nodeName := ""
+	if node.Node() != nil {
+		nodeName = node.Node().Name
+	}
+	podUID := ""
+	if pod != nil {
+		podUID = string(pod.UID)
+	}
+
+	if maxIndex == -1 {
+		// no fit, log and return
+		log.Log(log.ShimPredicates).Debug("Filter checks failed during preemption check, no fit",
+			zap.String("podUID", podUID),
+			zap.String("nodeID", nodeName))
+		return -1, nil, pluginErrors
+	}
+
+	// Phase 2: Reprieve verification
+	// Pods from 0 to startIndex-1 were required for physical resource constraints.
+	// We attempt to reprieve candidate pods from maxIndex down to startIndex in reverse order (from highest
+	// priority down to lowest). If filter plugins still pass when a candidate is added back, that pod is
+	// reprieved (spared from eviction).
+	unreprievedVictims := make([]*v1.Pod, 0, maxIndex-startIndex+1)
+	for j := maxIndex; j >= startIndex; j-- {
+		if !removed[j] {
+			continue
+		}
+		candidate := victims[j]
+		if err := p.addPod(ctx, preemptingNode, stateCopy, pod, candidate); err != nil {
+			pluginErrors[err.Error()]++
+			return -1, nil, pluginErrors
 		}
 		status := p.runFilterPlugins(ctx, *p.allocationFilters, stateCopy, pod, preemptingNode)
 		if status.IsSuccess() {
-			return i, nil
+			log.Log(log.ShimPredicates).Debug("Pod reprieved from preemption victim list",
+				zap.String("podUID", string(candidate.UID)),
+				zap.String("nodeID", nodeName))
 		} else {
-			pluginErrors[status.Message()]++
+			if _, err := p.removePod(ctx, preemptingNode, stateCopy, pod, candidate); err != nil {
+				pluginErrors[err.Error()]++
+				return -1, nil, pluginErrors
+			}
+			unreprievedVictims = append(unreprievedVictims, candidate)
 		}
 	}
 
-	// no fit, log and return
-	log.Log(log.ShimPredicates).Debug("Filter checks failed during preemption check, no fit",
-		zap.String("podUID", string(pod.UID)),
-		zap.String("nodeID", node.Node().Name))
-	return -1, pluginErrors
+	// Append unreprieved predicate victims (including tipping victim victims[maxIndex]) in original ascending order
+	for k := len(unreprievedVictims) - 1; k >= 0; k-- {
+		finalVictims = append(finalVictims, unreprievedVictims[k])
+	}
+
+	return maxIndex, finalVictims, nil
 }
 
 func (p *predicateManagerImpl) Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error {
@@ -154,6 +210,36 @@ func (p *predicateManagerImpl) PreBind(pod *v1.Pod, cycleState *framework.CycleS
 	return nil
 }
 
+func (p *predicateManagerImpl) addPod(ctx context.Context, node fwk.NodeInfo, state *framework.CycleState, podToSchedule *v1.Pod, victim *v1.Pod) error {
+	if victim == nil {
+		return nil
+	}
+	podInfo, err := framework.NewPodInfo(victim)
+	if err != nil {
+		return err
+	}
+	node.AddPodInfo(podInfo)
+	var skipPlugins sets.Set[string]
+	if state != nil {
+		skipPlugins = state.GetSkipFilterPlugins()
+	}
+	for _, pl := range *p.allocationPreFilters {
+		if skipPlugins.Has(pl.Name()) {
+			continue
+		}
+		if ext := pl.PreFilterExtensions(); ext != nil {
+			if status := ext.AddPod(ctx, state, podToSchedule, podInfo, node); !status.IsSuccess() {
+				log.Log(log.ShimPredicates).Debug("Failed to add pod in prefilter extension",
+					zap.String("plugin", pl.Name()),
+					zap.String("podUID", string(victim.UID)),
+					zap.String("status", status.Message()))
+				return status.AsError()
+			}
+		}
+	}
+	return nil
+}
+
 func (p *predicateManagerImpl) Unreserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) {
 	reservePl := *p.reservePlugins
 	for _, pl := range reservePl {
@@ -161,19 +247,19 @@ func (p *predicateManagerImpl) Unreserve(pod *v1.Pod, cycleState *framework.Cycl
 	}
 }
 
-func (p *predicateManagerImpl) removePod(ctx context.Context, node fwk.NodeInfo, state *framework.CycleState, podToSchedule *v1.Pod, victim *v1.Pod) error {
+func (p *predicateManagerImpl) removePod(ctx context.Context, node fwk.NodeInfo, state *framework.CycleState, podToSchedule *v1.Pod, victim *v1.Pod) (bool, error) {
 	if victim == nil {
-		return nil
+		return false, nil
 	}
 	if err := node.RemovePod(p.klogger, victim); err != nil {
 		log.Log(log.ShimPredicates).Debug("Failed to remove pod from nodeInfo during preemption check",
 			zap.String("podUID", string(victim.UID)),
 			zap.Error(err))
-		return nil
+		return false, nil
 	}
 	podInfo, err := framework.NewPodInfo(victim)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var skipPlugins sets.Set[string]
 	if state != nil {
@@ -189,11 +275,11 @@ func (p *predicateManagerImpl) removePod(ctx context.Context, node fwk.NodeInfo,
 					zap.String("plugin", pl.Name()),
 					zap.String("podUID", string(victim.UID)),
 					zap.String("status", status.Message()))
-				return status.AsError()
+				return false, status.AsError()
 			}
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func (p *predicateManagerImpl) PreFilter(pod *v1.Pod, allocate bool) (map[string]*si.Empty, *framework.CycleState, error) {

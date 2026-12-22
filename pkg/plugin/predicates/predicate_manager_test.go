@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime2 "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
@@ -55,6 +56,11 @@ import (
 	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 	"github.com/apache/yunikorn-k8shim/pkg/plugin/support"
+)
+
+const (
+	testNamespace = "default"
+	testNodeName  = "node0"
 )
 
 var (
@@ -92,10 +98,13 @@ type preBindInjectedResult struct {
 
 type MockPreFilterExtension struct {
 	removePodStatus map[string]*fwk.Status
+	addPodStatus    map[string]*fwk.Status
+	addPodCalled    bool
 }
 
-func (m *MockPreFilterExtension) AddPod(_ context.Context, _ fwk.CycleState, _ *v1.Pod, _ fwk.PodInfo, _ fwk.NodeInfo) *fwk.Status {
-	return nil
+func (m *MockPreFilterExtension) AddPod(_ context.Context, _ fwk.CycleState, _ *v1.Pod, podInfo fwk.PodInfo, _ fwk.NodeInfo) *fwk.Status {
+	m.addPodCalled = true
+	return m.addPodStatus[string(podInfo.GetPod().UID)]
 }
 
 func (m *MockPreFilterExtension) RemovePod(_ context.Context, _ fwk.CycleState, _ *v1.Pod, podInfo fwk.PodInfo, _ fwk.NodeInfo) *fwk.Status {
@@ -202,7 +211,7 @@ func TestPreemptionFilterWithVictims(t *testing.T) {
 	pod.UID = "smallpod"
 	node := framework.NewNodeInfo()
 	node.SetNode(&v1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "node0", UID: "node0"},
+		ObjectMeta: metav1.ObjectMeta{Name: testNodeName, UID: testNodeName},
 		Status: v1.NodeStatus{
 			Capacity:    makeResources(1000, 100000000, 10, 0, 0, 0),
 			Allocatable: makeResources(1000, 100000000, 10, 0, 0, 0),
@@ -249,7 +258,7 @@ func TestPreemptionFilterWithVictims(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, cycleState, err := predicateManager.PreFilter(tt.pod, true)
 			assert.NilError(t, err)
-			index, pluginErrors := predicateManager.PreemptionFilter(tt.pod, tt.node, cycleState, tt.victims, 1)
+			index, _, pluginErrors := predicateManager.PreemptionFilter(tt.pod, tt.node, cycleState, tt.victims, 1)
 			assert.Equal(t, index, tt.expectedIndex, "wrong victim index")
 			assert.Equal(t, len(pluginErrors), tt.expectedFilterErrorCount, "wrong number of victim error")
 		})
@@ -317,34 +326,47 @@ func TestPreemptionFilter_InterPodAntiAffinity(t *testing.T) {
 	assert.Assert(t, filterErr != nil, "Filter should fail due to anti-affinity conflict")
 
 	// PreemptionFilter should remove victim and succeed at index 0
-	index, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{victim}, 0)
+	index, victimPods, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{victim}, 0)
 	assert.Equal(t, index, 0, "PreemptionFilter should succeed after removing the conflicting victim")
 	assert.Equal(t, len(pluginErrors), 0, "wrong number of victim error")
+	assert.Equal(t, len(victimPods), 1)
+	assert.Equal(t, victimPods[0].Name, "victim")
 
 	// Ensure caller's original cycleState was not corrupted / mutated
 	originalFilterErr := predicateManager.Filter(pod, nodeInfo, cycleState, true)
 	assert.Assert(t, originalFilterErr != nil, "Original cycleState should remain unmodified")
 
 	// PreemptionFilter with startIndex > 0 (earlier resource victims removed)
-	indexStartIndex, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{resourceVictim, victim}, 1)
+	indexStartIndex, startIndexVictims, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{resourceVictim, victim}, 1)
 	assert.Equal(t, indexStartIndex, 1, "PreemptionFilter should succeed with startIndex > 0")
 	assert.Equal(t, len(pluginErrors), 0, "wrong number of victim error")
+	assert.Equal(t, len(startIndexVictims), 2)
+	assert.Equal(t, startIndexVictims[0].Name, "resource-victim")
+	assert.Equal(t, startIndexVictims[1].Name, "victim")
+
+	// PreemptionFilter with nil victim before startIndex (must not include nil in final victims)
+	indexNilMandatory, nilMandatoryVictims, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nil, resourceVictim, victim}, 2)
+	assert.Equal(t, indexNilMandatory, 2, "PreemptionFilter should skip nil victims before startIndex")
+	assert.Equal(t, len(pluginErrors), 0, "wrong number of victim error")
+	assert.DeepEqual(t, nilMandatoryVictims, []*v1.Pod{resourceVictim, victim})
 
 	// PreemptionFilter with nil victim (handling concurrent pod deletion in cache)
-	indexNil, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nil, victim}, 0)
+	indexNil, nilVictims, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nil, victim}, 0)
 	assert.Equal(t, indexNil, 1, "PreemptionFilter should skip nil victims safely")
 	assert.Equal(t, len(pluginErrors), 0, "wrong number of victim error")
+	assert.Equal(t, len(nilVictims), 1)
+	assert.Equal(t, nilVictims[0].Name, "victim")
 
 	// PreemptionFilter with non-existent victim (safely tolerated without crashing or aborting, succeeds once conflicting victim is removed)
 	nonExistentVictim := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "non-existent-victim", UID: "non-existent-victim-uid", Namespace: defaultNS},
 	}
-	indexNonExistent, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nonExistentVictim, victim}, 0)
+	indexNonExistent, _, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nonExistentVictim, victim}, 0)
 	assert.Equal(t, indexNonExistent, 1, "PreemptionFilter should tolerate non-existent victim and succeed at index 1")
 	assert.Equal(t, len(pluginErrors), 0, "wrong number of victim error")
 
 	// PreemptionFilter with only non-existent victim fails because conflicting victim remains on node
-	indexUnresolved, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nonExistentVictim}, 0)
+	indexUnresolved, _, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nonExistentVictim}, 0)
 	assert.Equal(t, indexUnresolved, -1, "PreemptionFilter should return -1 as conflicting victim is not removed")
 	assert.Equal(t, len(pluginErrors), 1, "wrong number of victim error")
 
@@ -369,60 +391,202 @@ func TestPreemptionFilter_InterPodAntiAffinity(t *testing.T) {
 		},
 	}
 	nodeInfo.AddPod(malformedVictim)
-	indexMalformed, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{malformedVictim, victim}, 0)
+	indexMalformed, _, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{malformedVictim, victim}, 0)
 	assert.Equal(t, indexMalformed, -1, "PreemptionFilter should return -1 when victim NewPodInfo fails")
 	assert.Equal(t, len(pluginErrors), 1, "wrong number of victim error")
 }
 
-func TestPreemptionFilter_PreFilterExtensions(t *testing.T) {
+func newLabeledVictimPod(name, appLabel string, cpu int64) *v1.Pod {
+	pod := newResourcePod(framework.Resource{MilliCPU: cpu, Memory: 1000000})
+	pod.Name = name
+	pod.UID = types.UID(name)
+	pod.Namespace = testNamespace
+	pod.Labels = map[string]string{"app": appLabel}
+	pod.Spec.NodeName = testNodeName
+	return pod
+}
+
+func TestPreemptionFilter_Reprieve(t *testing.T) {
 	tests := []struct {
-		name            string
-		preFilterStatus fwk.Code
-		startIndex      int
-		nodeVictims     []string
-		wantIndex       int
+		name                string
+		victims             []*v1.Pod
+		onNodeStart         int
+		startIndex          int
+		expectedIndex       int
+		expectedVictimNames []string
 	}{
 		{
-			name:            "skipped prefilter plugin is bypassed and succeeds",
-			preFilterStatus: fwk.Skip,
-			startIndex:      0,
-			nodeVictims:     []string{"victim0", "victim1"},
-			wantIndex:       0,
+			name: "reprieve innocent victims with resource victim",
+			victims: []*v1.Pod{
+				newLabeledVictimPod("pod0", "safe0", 100),
+				newLabeledVictimPod("pod1", "safe1", 100),
+				newLabeledVictimPod("pod2", "safe2", 100),
+				newLabeledVictimPod("pod3", "conflict", 100),
+			},
+			startIndex:          1,
+			expectedIndex:       3,
+			expectedVictimNames: []string{"pod0", "pod3"},
 		},
 		{
-			name:            "failing extension at predicate loop aborts preemption",
-			preFilterStatus: fwk.Success,
-			startIndex:      0,
-			nodeVictims:     []string{"victim0", "victim1"},
-			wantIndex:       -1,
+			name: "reprieve all innocent with startIndex zero",
+			victims: []*v1.Pod{
+				newLabeledVictimPod("pod0", "safe0", 100),
+				newLabeledVictimPod("pod1", "safe1", 100),
+				newLabeledVictimPod("pod2", "conflict", 100),
+			},
+			startIndex:          0,
+			expectedIndex:       2,
+			expectedVictimNames: []string{"pod2"},
 		},
 		{
-			name:            "failing extension before startIndex aborts preemption",
-			preFilterStatus: fwk.Success,
-			startIndex:      1,
-			nodeVictims:     []string{"victim0", "victim1"},
-			wantIndex:       -1,
+			name: "reprieve innocent between multiple violators",
+			victims: []*v1.Pod{
+				newLabeledVictimPod("pod0", "safe0", 100),
+				newLabeledVictimPod("pod1", "conflict", 100),
+				newLabeledVictimPod("pod2", "safe2", 100),
+				newLabeledVictimPod("pod3", "conflict", 100),
+			},
+			startIndex:          0,
+			expectedIndex:       3,
+			expectedVictimNames: []string{"pod1", "pod3"},
 		},
 		{
-			name:            "failing extension on non-existent victim is ignored when node.RemovePod fails",
-			preFilterStatus: fwk.Success,
-			startIndex:      1,
-			nodeVictims:     []string{"victim1"},
-			wantIndex:       1,
+			name: "skip ghost victim not present on node",
+			victims: []*v1.Pod{
+				newLabeledVictimPod("podA", "conflict", 100),
+				newLabeledVictimPod("podB", "conflict", 100),
+			},
+			onNodeStart:         1,
+			startIndex:          0,
+			expectedIndex:       1,
+			expectedVictimNames: []string{"podB"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ep := enabledPlugins(noderesources.Name, interpodaffinity.Name)
+			handle, lister := getFrameworkHandle()
+			config, err := DefaultConfig()
+			assert.NilError(t, err)
+			pm := newPredicateManagerInternal(handle, plugins.NewInTreeRegistry(), config, ep, ep, ep, ep, nil, nil)
+
+			node := &v1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   testNodeName,
+					Labels: map[string]string{v1.LabelHostname: testNodeName},
+				},
+				Status: v1.NodeStatus{
+					Capacity:    makeResources(2000, 2000000000, 10, 0, 0, 0),
+					Allocatable: makeResources(2000, 2000000000, 10, 0, 0, 0),
+				},
+			}
+			nodeInfo := framework.NewNodeInfo(tt.victims[tt.onNodeStart:]...)
+			nodeInfo.SetNode(node)
+			lister.NodeLister().Set([]fwk.NodeInfo{nodeInfo})
+
+			incomingPod := newResourcePod(framework.Resource{MilliCPU: 500, Memory: 1000000})
+			incomingPod.Name = "incoming"
+			incomingPod.UID = "incoming"
+			incomingPod.Namespace = testNamespace
+			incomingPod.Spec.Affinity = &v1.Affinity{
+				PodAntiAffinity: &v1.PodAntiAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{
+						{
+							LabelSelector: &metav1.LabelSelector{
+								MatchExpressions: []metav1.LabelSelectorRequirement{
+									{Key: "app", Operator: metav1.LabelSelectorOpIn, Values: []string{"conflict"}},
+								},
+							},
+							TopologyKey: v1.LabelHostname,
+						},
+					},
+				},
+			}
+
+			_, cycleState, err := pm.PreFilter(incomingPod, true)
+			assert.NilError(t, err)
+
+			index, victimPods, pluginErrors := pm.PreemptionFilter(incomingPod, nodeInfo, cycleState, tt.victims, tt.startIndex)
+			assert.Equal(t, index, tt.expectedIndex)
+			assert.Equal(t, len(pluginErrors), 0)
+			actualNames := make([]string, len(victimPods))
+			for i, v := range victimPods {
+				actualNames[i] = v.Name
+			}
+			assert.DeepEqual(t, actualNames, tt.expectedVictimNames)
+		})
+	}
+}
+
+func TestPreemptionFilter_PreFilterExtensions(t *testing.T) {
+	tests := []struct {
+		name             string
+		preFilterStatus  fwk.Code
+		startIndex       int
+		nodeVictims      []string
+		addPodErrUID     string
+		wantIndex        int
+		wantAddPodCalled bool
+	}{
+		{
+			name:             "skipped prefilter plugin is bypassed and succeeds",
+			preFilterStatus:  fwk.Skip,
+			startIndex:       0,
+			nodeVictims:      []string{"victim0", "victim1"},
+			wantIndex:        0,
+			wantAddPodCalled: false,
+		},
+		{
+			name:             "failing extension at predicate loop aborts preemption",
+			preFilterStatus:  fwk.Success,
+			startIndex:       0,
+			nodeVictims:      []string{"victim0", "victim1"},
+			wantIndex:        -1,
+			wantAddPodCalled: false,
+		},
+		{
+			name:             "failing extension before startIndex aborts preemption",
+			preFilterStatus:  fwk.Success,
+			startIndex:       1,
+			nodeVictims:      []string{"victim0", "victim1"},
+			wantIndex:        -1,
+			wantAddPodCalled: false,
+		},
+		{
+			name:             "failing extension on non-existent victim is ignored when node.RemovePod fails",
+			preFilterStatus:  fwk.Success,
+			startIndex:       1,
+			nodeVictims:      []string{"victim1"},
+			wantIndex:        1,
+			wantAddPodCalled: true,
+		},
+		{
+			name:             "failing extension in AddPod aborts preemption",
+			preFilterStatus:  fwk.Success,
+			startIndex:       1,
+			nodeVictims:      []string{"victim1"},
+			addPodErrUID:     "victim1-uid",
+			wantIndex:        -1,
+			wantAddPodCalled: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pluginName := "mock-prefilter-ext-plugin"
+			mockExt := &MockPreFilterExtension{
+				removePodStatus: map[string]*fwk.Status{
+					"victim0-uid": fwk.NewStatus(fwk.Error, "mock error in RemovePod"),
+				},
+				addPodStatus: map[string]*fwk.Status{
+					tt.addPodErrUID: fwk.NewStatus(fwk.Error, "mock error in AddPod"),
+				},
+			}
 			mockPreFilter := &MockPreFilterPlugin{
 				name: pluginName,
 				inj:  preFilterInjectedResult{PreFilterStatus: int(tt.preFilterStatus)},
-				ext: &MockPreFilterExtension{
-					removePodStatus: map[string]*fwk.Status{
-						"victim0-uid": fwk.NewStatus(fwk.Error, "mock error in RemovePod"),
-					},
-				},
+				ext:  mockExt,
 			}
 			mockFilter := &MockFilterPlugin{
 				name: "mock-filter",
@@ -464,8 +628,9 @@ func TestPreemptionFilter_PreFilterExtensions(t *testing.T) {
 				assert.Assert(t, cycleState.GetSkipFilterPlugins().Has(pluginName), "plugin should be skipped")
 			}
 
-			idx, pluginErrors := p.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{allVictims["victim0"], allVictims["victim1"]}, tt.startIndex)
+			idx, _, pluginErrors := p.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{allVictims["victim0"], allVictims["victim1"]}, tt.startIndex)
 			assert.Equal(t, idx, tt.wantIndex)
+			assert.Equal(t, mockExt.addPodCalled, tt.wantAddPodCalled, "unexpected AddPod call")
 			if tt.wantIndex == -1 {
 				assert.Equal(t, len(pluginErrors), 1, "wrong number of victim error")
 			} else {
@@ -2921,7 +3086,7 @@ func TestPreemptionFilter(t *testing.T) {
 				newResourcePod(framework.Resource{MilliCPU: 100, Memory: 1000000}),
 			}
 			victims[0].Name = "pod0"
-			idx, pluginErrors := p.PreemptionFilter(tc.pod, nodeInfo, cycleState, victims, 0)
+			idx, _, pluginErrors := p.PreemptionFilter(tc.pod, nodeInfo, cycleState, victims, 0)
 			if tc.errorExpected != nil {
 				assert.Equal(t, idx, -1)
 				assert.Assert(t, len(pluginErrors) >= 1, "atleast one plugin should have failed")

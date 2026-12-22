@@ -22,7 +22,7 @@ go 1.27
 
 require (
 	github.com/apache/yunikorn-core v0.0.0-20261210081321-f6b0d4f28f31
-	github.com/apache/yunikorn-scheduler-interface v0.0.0-20261210040725-dff9779773e5
+	github.com/apache/yunikorn-scheduler-interface v1.10.1-0.20261210051644-dd838633f4bf
 	github.com/google/go-cmp v0.7.0
 	github.com/looplab/fsm v1.0.4
 	github.com/onsi/ginkgo/v2 v2.36.0
