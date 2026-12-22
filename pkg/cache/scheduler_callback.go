@@ -76,7 +76,8 @@ func (callback *AsyncRMCallback) UpdateAllocation(response *si.AllocationRespons
 		// ConditionWithContextFunc receives a context derived from callback.stopCtx; closure accesses callback.context directly.
 		err := wait.ExponentialBackoffWithContext(callback.stopCtx, backOff, func(_ context.Context) (bool, error) {
 			if assumeErr := callback.context.AssumePod(alloc.AllocationKey, alloc.NodeID); assumeErr != nil {
-				if errors.Is(assumeErr, errPodRemoved) {
+				if errors.Is(assumeErr, errPodRemoved) || errors.Is(assumeErr, errNodeRemoved) {
+					log.Log(log.ShimRMCallback).Info("AssumePod failed, not retrying", zap.Error(assumeErr))
 					return false, assumeErr
 				}
 				log.Log(log.ShimRMCallback).Error("AssumePod failed, retrying", zap.Error(assumeErr))
@@ -108,7 +109,7 @@ func (callback *AsyncRMCallback) UpdateAllocation(response *si.AllocationRespons
 				task.releaseRemovedPod(task.pod, nil, alloc.NodeID, false)
 				continue
 			}
-			if task.IsPlaceholder() {
+			if task.IsPlaceholder() && !errors.Is(err, errNodeRemoved) {
 				// Placeholder tasks do not have volume bindings, so AssumePod failure
 				// is unexpected and unrecoverable; wrap the error with context.
 				wrappedErr := fmt.Errorf("placeholder task does not have volume bindings, AssumePod failed: %w", err)

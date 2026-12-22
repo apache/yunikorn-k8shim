@@ -185,14 +185,17 @@ func TestUpdateAllocation_PlaceholderTask_AssumePodFails(t *testing.T) {
 	assert.Assert(t, assumePodErrorFound, "no event with reason 'AssumePodError' was recorded")
 }
 
-func TestUpdateAllocation_NewTask_PodRemoved(t *testing.T) {
+func TestUpdateAllocation_NewTask_PodOrNodeRemoved(t *testing.T) {
 	for name, tc := range map[string]struct {
 		placeholder bool
 		dra         bool
+		removeNode  bool
 	}{
-		"pod":         {},
-		"DRA pod":     {dra: true},
-		"placeholder": {placeholder: true},
+		"pod removed":                  {},
+		"DRA pod removed":              {dra: true},
+		"placeholder removed":          {placeholder: true},
+		"node removed":                 {removeNode: true},
+		"node removed for placeholder": {placeholder: true, removeNode: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			callback, context := initCallbackTest(t, false, tc.placeholder)
@@ -203,8 +206,12 @@ func TestUpdateAllocation_NewTask_PodRemoved(t *testing.T) {
 			if tc.dra {
 				task.pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "gpu"}}
 			}
-			// as after the pod delete, before its CompleteTask is handled
-			context.schedulerCache.RemovePod(task.GetTaskPod())
+			if tc.removeNode {
+				context.schedulerCache.RemoveNode(context.schedulerCache.GetNode(fakeNodeName).Node())
+			} else {
+				// as after the pod delete, before its CompleteTask is handled
+				context.schedulerCache.RemovePod(task.GetTaskPod())
+			}
 
 			var releases, rollbacks atomic.Int32
 			//nolint:errcheck
@@ -228,8 +235,12 @@ func TestUpdateAllocation_NewTask_PodRemoved(t *testing.T) {
 			})
 			assert.NilError(t, err, "error updating allocation")
 			assert.Assert(t, time.Since(start) < time.Second, "AssumePod should not be retried")
-			assert.Equal(t, int32(1), releases.Load(), "the allocation should be released")
-			assert.Equal(t, int32(0), rollbacks.Load(), "the allocation should not be rolled back")
+			wantReleases, wantRollbacks := int32(1), int32(0)
+			if tc.removeNode {
+				wantReleases, wantRollbacks = 0, 1
+			}
+			assert.Equal(t, wantReleases, releases.Load(), "a removed pod should be released")
+			assert.Equal(t, wantRollbacks, rollbacks.Load(), "only a removed node should be rolled back")
 		})
 	}
 }

@@ -2787,7 +2787,7 @@ func TestAssumePod_NodeNotFound(t *testing.T) {
 	defer dispatcher.Stop()
 
 	err := context.AssumePod(pod1UID, "nonexistent-node")
-	assert.NilError(t, err)
+	assert.ErrorIs(t, err, errNodeRemoved)
 	assert.Assert(t, !context.schedulerCache.IsAssumedPod(pod1UID))
 	podInCache := context.schedulerCache.GetPod(pod1UID)
 	assert.Assert(t, podInCache != nil, "pod not found in cache")
