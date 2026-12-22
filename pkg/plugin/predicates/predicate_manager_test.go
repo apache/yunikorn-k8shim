@@ -1436,9 +1436,10 @@ func newPodWithPort(hostPorts ...int) *v1.Pod {
 
 func TestEnableOptionalKubernetesFeatureGates(t *testing.T) {
 	EnableOptionalKubernetesFeatureGates()
-	assert.Assert(t, feature.DefaultFeatureGate.Enabled(features.PodLevelResources), "pod level resources not enabled")
-	assert.Assert(t, feature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling), "in-place pod vertical scaling not enabled")
-	assert.Assert(t, feature.DefaultFeatureGate.Enabled(features.InterPodAffinityHostnameFastPath), "inter-pod affinity hostname fast path not enabled")
+	gate := feature.DefaultMutableFeatureGate
+	assert.Assert(t, client.IsFeatureEnabledAtVersion(gate, features.PodLevelResources, gate.EmulationVersion()), "pod level resources not enabled")
+	assert.Assert(t, client.IsFeatureEnabledAtVersion(gate, features.InPlacePodVerticalScaling, gate.EmulationVersion()), "in-place pod vertical scaling not enabled")
+	assert.Assert(t, client.IsFeatureEnabledAtVersion(gate, features.InterPodAffinityHostnameFastPath, gate.EmulationVersion()), "inter-pod affinity hostname fast path not enabled")
 }
 
 func TestSetFeatureGate(t *testing.T) {
@@ -1462,10 +1463,10 @@ func TestSetFeatureGate(t *testing.T) {
 			err := gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{"TestFeature": tc.spec, "OtherFeature": beta})
 			assert.NilError(t, err, "failed to add the features")
 			assert.Equal(t, SetFeatureGate(gate, "TestFeature", tc.enable) != nil, tc.fails, "unexpected error")
-			assert.Equal(t, gate.Enabled("TestFeature"), tc.enabled, "unexpected feature state")
+			assert.Equal(t, client.IsFeatureEnabledAtVersion(gate, "TestFeature", gate.EmulationVersion()), tc.enabled, "unexpected feature state")
 			// a refused change must not break later ones
 			assert.NilError(t, SetFeatureGate(gate, "OtherFeature", false), "failed to turn off another feature")
-			assert.Assert(t, !gate.Enabled("OtherFeature"), "other feature not turned off")
+			assert.Assert(t, !client.IsFeatureEnabledAtVersion(gate, "OtherFeature", gate.EmulationVersion()), "other feature not turned off")
 		})
 	}
 }
@@ -1490,8 +1491,8 @@ func TestDisableUnsupportedDRAFeatures(t *testing.T) {
 				features.DRAExtendedResource: tc.extendedResourceSpec, features.DRADeviceBindingConditions: beta})
 			assert.NilError(t, err, "failed to add the features")
 			DisableUnsupportedDRAFeatures(gate, tc.serverExtendedResource)
-			assert.Equal(t, gate.Enabled(features.DRAExtendedResource), tc.extendedResource, "unexpected DRAExtendedResource state")
-			assert.Assert(t, !gate.Enabled(features.DRADeviceBindingConditions), "DRADeviceBindingConditions not turned off")
+			assert.Equal(t, client.IsFeatureEnabledAtVersion(gate, features.DRAExtendedResource, gate.EmulationVersion()), tc.extendedResource, "unexpected DRAExtendedResource state")
+			assert.Assert(t, !client.IsFeatureEnabledAtVersion(gate, features.DRADeviceBindingConditions, gate.EmulationVersion()), "DRADeviceBindingConditions not turned off")
 		})
 	}
 }
