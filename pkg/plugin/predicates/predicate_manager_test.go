@@ -1472,28 +1472,14 @@ func TestSetFeatureGate(t *testing.T) {
 
 func TestDisableUnsupportedDRAFeatures(t *testing.T) {
 	beta := featuregate.FeatureSpec{Default: true, PreRelease: featuregate.Beta}
-	locked := featuregate.FeatureSpec{Default: true, PreRelease: featuregate.GA, LockToDefault: true}
-	tests := map[string]struct {
-		extendedResourceSpec   featuregate.FeatureSpec
-		serverExtendedResource bool
-		extendedResource       bool
-	}{
-		"server with extended resources":    {extendedResourceSpec: beta, serverExtendedResource: true, extendedResource: true},
-		"server without extended resources": {extendedResourceSpec: beta},
-		// as in k8s 1.37: the refused DRAExtendedResource must not keep DRADeviceBindingConditions on
-		"locked extended resources": {extendedResourceSpec: locked, extendedResource: true},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			gate := featuregate.NewFeatureGate()
-			err := gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
-				features.DRAExtendedResource: tc.extendedResourceSpec, features.DRADeviceBindingConditions: beta})
-			assert.NilError(t, err, "failed to add the features")
-			DisableUnsupportedDRAFeatures(gate, tc.serverExtendedResource)
-			assert.Equal(t, gate.Enabled(features.DRAExtendedResource), tc.extendedResource, "unexpected DRAExtendedResource state")
-			assert.Assert(t, !gate.Enabled(features.DRADeviceBindingConditions), "DRADeviceBindingConditions not turned off")
-		})
-	}
+	gate := featuregate.NewFeatureGate()
+	// not locked as in 1.37, so turning DRAExtendedResource off would succeed
+	err := gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{
+		features.DRAExtendedResource: beta, features.DRADeviceBindingConditions: beta})
+	assert.NilError(t, err, "failed to add the features")
+	DisableUnsupportedDRAFeatures(gate)
+	assert.Assert(t, gate.Enabled(features.DRAExtendedResource), "DRAExtendedResource turned off")
+	assert.Assert(t, !gate.Enabled(features.DRADeviceBindingConditions), "DRADeviceBindingConditions not turned off")
 }
 
 func TestRunGeneralPredicates(t *testing.T) {

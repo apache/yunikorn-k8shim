@@ -322,13 +322,10 @@ func SetFeatureGate(gate featuregate.MutableFeatureGate, name featuregate.Featur
 	return gate.OverrideDefault(name, enabled)
 }
 
-// DisableUnsupportedDRAFeatures turns off the DRA features that the server or the shim does not support.
-func DisableUnsupportedDRAFeatures(gate featuregate.MutableFeatureGate, serverExtendedResource bool) {
+// DisableUnsupportedDRAFeatures turns off the DRA features that the shim does not support.
+func DisableUnsupportedDRAFeatures(gate featuregate.MutableFeatureGate) {
 	// PreBind would call EventRecorder, which the framework handle does not support
 	off := []featuregate.Feature{features.DRADeviceBindingConditions}
-	if !serverExtendedResource {
-		off = append(off, features.DRAExtendedResource)
-	}
 	for _, name := range off {
 		if err := SetFeatureGate(gate, name, false); err != nil {
 			log.Log(log.ShimPredicates).Warn("unable to turn off the feature", zap.String("feature", string(name)), zap.Error(err))
