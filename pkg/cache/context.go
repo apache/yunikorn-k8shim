@@ -42,6 +42,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/klog/v2"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
@@ -127,7 +128,8 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 	informerFactory := apis.GetAPIs().InformerFactory
 	csiManager := support.NewCSIManager(apis.GetAPIs().CSINodeInformer.Lister())
 
-	var sharedDRAManager *dynamicresources.DefaultDRAManager
+	// a typed nil would pass the plugins' nil checks
+	var sharedDRAManager fwk.SharedDRAManager
 	if apis.GetAPIs().IsFeatureEnabled(features.DynamicResourceAllocation) {
 		predicates.DisableUnsupportedDRAFeatures(feature.DefaultMutableFeatureGate, apis.GetAPIs().IsFeatureEnabled(features.DRAExtendedResource))
 		resourceClaimInformer := apis.GetAPIs().ResourceClaimsInformer.Informer()
