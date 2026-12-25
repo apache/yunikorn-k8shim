@@ -111,24 +111,21 @@ func TestUpdatePodLabelForAdmissionController(t *testing.T) {
 	// we generate new appId/queue labels
 	pod := createTestingPodWithMeta()
 	if result := updatePodLabel(pod, Default, false); result != nil {
-		assert.Equal(t, len(result), 3)
+		assert.Equal(t, len(result), 2)
 		assert.Equal(t, result["random"], "random")
 		assert.Equal(t, strings.HasPrefix(result[constants.CanonicalLabelApplicationID], constants.AutoGenAppPrefix), true)
-		assert.Equal(t, strings.HasPrefix(result[constants.LabelApplicationID], constants.AutoGenAppPrefix), true)
 	} else {
 		t.Fatal("UpdatePodLabelForAdmissionController is not as expected")
 	}
 
 	// verify if appId/queue is given in the canonical labels
-	// we won't modify the value and will add it to non-canonical label for backward compatibility
+	// we won't modify the value and won't add the non-canonical labels
 	pod = createTestingPodWithLabels(dummyAppId, dummyQueueName)
 	if result := updatePodLabel(pod, Default, false); result != nil {
-		assert.Equal(t, len(result), 5)
+		assert.Equal(t, len(result), 3)
 		assert.Equal(t, result["random"], "random")
 		assert.Equal(t, result[constants.CanonicalLabelApplicationID], dummyAppId)
-		assert.Equal(t, result[constants.LabelApplicationID], dummyAppId)
 		assert.Equal(t, result[constants.CanonicalLabelQueueName], dummyQueueName)
-		assert.Equal(t, result[constants.LabelQueueName], dummyQueueName)
 	} else {
 		t.Fatal("UpdatePodLabelForAdmissionController is not as expected")
 	}
@@ -149,9 +146,8 @@ func TestUpdatePodLabelForAdmissionController(t *testing.T) {
 	pod = createTestingPodNoNamespaceAndLabels()
 
 	if result := updatePodLabel(pod, Default, false); result != nil {
-		assert.Equal(t, len(result), 2)
+		assert.Equal(t, len(result), 1)
 		assert.Equal(t, strings.HasPrefix(result[constants.CanonicalLabelApplicationID], constants.AutoGenAppPrefix), true)
-		assert.Equal(t, strings.HasPrefix(result[constants.LabelApplicationID], constants.AutoGenAppPrefix), true)
 	} else {
 		t.Fatal("UpdatePodLabelForAdmissionController is not as expected")
 	}
@@ -159,18 +155,16 @@ func TestUpdatePodLabelForAdmissionController(t *testing.T) {
 	// pod name might be empty, it can comes from generatedName
 	pod = createTestingPodWithGenerateName()
 	if result := updatePodLabel(pod, Default, false); result != nil {
-		assert.Equal(t, len(result), 2)
+		assert.Equal(t, len(result), 1)
 		assert.Equal(t, strings.HasPrefix(result[constants.CanonicalLabelApplicationID], constants.AutoGenAppPrefix), true)
-		assert.Equal(t, strings.HasPrefix(result[constants.LabelApplicationID], constants.AutoGenAppPrefix), true)
 	} else {
 		t.Fatal("UpdatePodLabelForAdmissionController is not as expected")
 	}
 
 	pod = createMinimalTestingPod()
 	if result := updatePodLabel(pod, Default, false); result != nil {
-		assert.Equal(t, len(result), 2)
+		assert.Equal(t, len(result), 1)
 		assert.Equal(t, strings.HasPrefix(result[constants.CanonicalLabelApplicationID], constants.AutoGenAppPrefix), true)
-		assert.Equal(t, strings.HasPrefix(result[constants.LabelApplicationID], constants.AutoGenAppPrefix), true)
 	} else {
 		t.Fatal("UpdatePodLabelForAdmissionController is not as expected")
 	}
@@ -180,12 +174,10 @@ func TestDefaultQueueName(t *testing.T) {
 	defaultConf := createConfig()
 	pod := createTestingPodWithMeta()
 	if result := updatePodLabel(pod, defaultConf.GetNamespace(), defaultConf.GetGenerateUniqueAppIds()); result != nil {
-		assert.Equal(t, len(result), 3)
+		assert.Equal(t, len(result), 2)
 		assert.Equal(t, result["random"], "random")
 		assert.Equal(t, result[constants.CanonicalLabelApplicationID], "yunikorn-default-autogen")
-		assert.Equal(t, result[constants.LabelApplicationID], "yunikorn-default-autogen")
 		assert.Equal(t, result[constants.CanonicalLabelQueueName], "")
-		assert.Equal(t, result[constants.LabelQueueName], "")
 	} else {
 		t.Fatal("UpdatePodLabelForAdmissionController is not as expected")
 	}
