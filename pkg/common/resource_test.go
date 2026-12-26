@@ -742,6 +742,104 @@ func TestGetPodResourcesWithInPlacePodVerticalScaling(t *testing.T) {
 	assert.Equal(t, res.Resources["pods"].GetValue(), int64(1))
 }
 
+func TestGetPodResourceRedistributedRequests(t *testing.T) {
+	requests := func(cpu, memory string) v1.ResourceRequirements {
+		return v1.ResourceRequirements{Requests: v1.ResourceList{
+			v1.ResourceCPU:    resource.MustParse(cpu),
+			v1.ResourceMemory: resource.MustParse(memory),
+		}}
+	}
+	status := func(name string, r v1.ResourceRequirements) v1.ContainerStatus {
+		return v1.ContainerStatus{Name: name, AllocatedResources: r.Requests.DeepCopy(), Resources: r.DeepCopy()}
+	}
+	large := requests("750m", "768Mi")
+	small := requests("250m", "256Mi")
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{Containers: []v1.Container{
+			{Name: "app", Resources: small},
+			{Name: "worker", Resources: large},
+		}},
+		Status: v1.PodStatus{ContainerStatuses: []v1.ContainerStatus{
+			status("worker", small), status("app", large),
+		}},
+	}
+	check := func(t *testing.T, p *v1.Pod, cpu, memoryMi int64) {
+		t.Helper()
+		before := p.DeepCopy()
+		got := GetPodResource(p)
+		assert.Equal(t, got.Resources[siCommon.CPU].GetValue(), cpu)
+		assert.Equal(t, got.Resources[siCommon.Memory].GetValue(), memoryMi<<20)
+		assert.Equal(t, got.Resources["pods"].GetValue(), int64(1))
+		assert.DeepEqual(t, p, before)
+	}
+
+	t.Run("requests exchanged before status catches up", func(t *testing.T) {
+		check(t, pod, 1000, 1024)
+	})
+	t.Run("CPU only", func(t *testing.T) {
+		p := pod.DeepCopy()
+		p.Spec.Containers[0].Resources = requests("250m", "768Mi")
+		p.Spec.Containers[1].Resources = requests("750m", "256Mi")
+		check(t, p, 1000, 1024)
+	})
+	t.Run("missing status falls back to spec", func(t *testing.T) {
+		p := pod.DeepCopy()
+		p.Status.ContainerStatuses = p.Status.ContainerStatuses[1:]
+		check(t, p, 1500, 1536)
+	})
+	t.Run("reported lists without CPU do not inherit the requested CPU", func(t *testing.T) {
+		p := pod.DeepCopy()
+		delete(p.Status.ContainerStatuses[0].AllocatedResources, v1.ResourceCPU)
+		delete(p.Status.ContainerStatuses[0].Resources.Requests, v1.ResourceCPU)
+		check(t, p, 1000, 1024)
+	})
+	t.Run("missing applied requests fall back to allocated", func(t *testing.T) {
+		p := pod.DeepCopy()
+		p.Status.ContainerStatuses[0].Resources = nil
+		check(t, p, 1000, 1024)
+	})
+	t.Run("infeasible resize keeps reported requests", func(t *testing.T) {
+		p := pod.DeepCopy()
+		p.Status.Conditions = []v1.PodCondition{{
+			Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonInfeasible,
+		}}
+		p.Spec.Containers[1].Resources = requests("2", "2Gi")
+		check(t, p, 1000, 1024)
+	})
+	t.Run("memory only", func(t *testing.T) {
+		p := pod.DeepCopy()
+		p.Spec.Containers[0].Resources = requests("750m", "256Mi")
+		p.Spec.Containers[1].Resources = requests("250m", "768Mi")
+		check(t, p, 1000, 1024)
+	})
+	t.Run("different peaks for each resource", func(t *testing.T) {
+		p := pod.DeepCopy()
+		p.Status.ContainerStatuses[1].AllocatedResources = requests("1", "768Mi").Requests
+		applied := requests("250m", "512Mi")
+		p.Status.ContainerStatuses[0].Resources = &applied
+		check(t, p, 1250, 1280)
+	})
+	t.Run("sidecar and init peak", func(t *testing.T) {
+		p := pod.DeepCopy()
+		sidecar := p.Spec.Containers[1]
+		sidecar.RestartPolicy = new(v1.ContainerRestartPolicyAlways)
+		p.Spec.InitContainers = []v1.Container{sidecar, {Name: "init", Resources: requests("500m", "128Mi")}}
+		p.Spec.Containers = p.Spec.Containers[:1]
+		p.Status.InitContainerStatuses = p.Status.ContainerStatuses[:1]
+		p.Status.ContainerStatuses = p.Status.ContainerStatuses[1:]
+		check(t, p, 1250, 1024)
+	})
+	t.Run("growth and shrink", func(t *testing.T) {
+		p := pod.DeepCopy()
+		p.Spec.Containers[0].Resources = requests("500m", "128Mi")
+		check(t, p, 1250, 1024)
+		p.Status.ContainerStatuses = []v1.ContainerStatus{
+			status("app", p.Spec.Containers[0].Resources), status("worker", p.Spec.Containers[1].Resources),
+		}
+		check(t, p, 1250, 896)
+	})
+}
+
 func TestBestEffortPod(t *testing.T) {
 	resources := make(map[v1.ResourceName]resource.Quantity)
 	containers := make([]v1.Container, 0)
