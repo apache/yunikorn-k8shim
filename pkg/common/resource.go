@@ -56,10 +56,6 @@ func (w *ResourceBuilder) Build() *si.Resource {
 // Scheduling only accounts for requests.
 // Convert the pod into a resource to allow for pod count checks in quotas and nodes.
 func GetPodResource(pod *v1.Pod) *si.Resource {
-	podResource := &si.Resource{
-		Resources: map[string]*si.Quantity{"pods": {Value: 1}},
-	}
-
 	// Init container statuses and pod statuses are reported in separate places, so build a fixed map here to make
 	// this easier to compute. This is ever so slightly more resource-intensive than computing inline, but is far more
 	// readable and less error prone. Since resource calculation is only done once per pod update, this overhead is
@@ -72,17 +68,7 @@ func GetPodResource(pod *v1.Pod) *si.Resource {
 		containerStatuses[pod.Status.InitContainerStatuses[idx].Name] = &pod.Status.InitContainerStatuses[idx]
 	}
 
-	// Add usage for each container
-	for _, container := range pod.Spec.Containers {
-		podResource = Add(podResource, computeContainerResource(pod, &container, containerStatuses))
-	}
-
-	// each resource compare between initcontainer and sum of containers
-	// InitContainers(i) requirement=sum(Sidecar requirement i-1)+InitContainer(i) request
-	// max(sum(Containers requirement)+sum(Sidecar requirement), InitContainer(i) requirement)
-	if len(pod.Spec.InitContainers) > 0 {
-		podResource = checkInitContainerRequest(pod, podResource, containerStatuses)
-	}
+	podResource := podContainerRequests(pod, containerStatuses)
 
 	// PodLevelResources feature:
 	// alpha: v1.32
@@ -108,22 +94,48 @@ func GetPodResource(pod *v1.Pod) *si.Resource {
 	return podResource
 }
 
-// computeContainerResource computes the max(spec...resources, status...allocatedResources, status...resources)
-// per KEP-1287 (in-place update of pod resources), unless resize status is PodResizeStatusInfeasible.
-func computeContainerResource(pod *v1.Pod, container *v1.Container, containerStatuses map[string]*v1.ContainerStatus) *si.Resource {
-	combined := &si.Resource{Resources: make(map[string]*si.Quantity)}
-	updateMax(combined, getResource(container.Resources.Requests))
-	if containerStatus := containerStatuses[container.Name]; containerStatus != nil {
-		if isResizeInfeasible(pod) && containerStatus.Resources != nil {
-			// resize request was denied; use container status requests as current value
-			return getResource(containerStatus.Resources.Requests)
-		}
-		updateMax(combined, getResource(containerStatus.AllocatedResources))
-		if containerStatus.Resources != nil {
-			updateMax(combined, getResource(containerStatus.Resources.Requests))
-		}
+// An in-place resize can move requests between containers. Compare whole-pod
+// totals so that peaks from different states are never added together.
+func podContainerRequests(pod *v1.Pod, statuses map[string]*v1.ContainerStatus) *si.Resource {
+	if isResizeInfeasible(pod) {
+		// Keep the existing fallback for a denied resize if the kubelet
+		// has not reported the applied requests for every container.
+		return aggregateRequests(pod, func(c *v1.Container) *si.Resource {
+			status := statuses[c.Name]
+			if status != nil && status.Resources != nil {
+				return getResource(status.Resources.Requests)
+			}
+			req := getResource(c.Resources.Requests)
+			if status != nil {
+				updateMax(req, getResource(status.AllocatedResources))
+			}
+			return req
+		})
 	}
-	return combined
+
+	total := aggregateRequests(pod, func(c *v1.Container) *si.Resource {
+		return getResource(c.Resources.Requests)
+	})
+	if len(statuses) == 0 {
+		return total
+	}
+	// Match Kubernetes' container-level fallback order for missing lists:
+	// applied -> allocated -> spec. A reported list is used as a whole.
+	allocated := func(c *v1.Container) *si.Resource {
+		if status := statuses[c.Name]; status != nil && status.AllocatedResources != nil {
+			return getResource(status.AllocatedResources)
+		}
+		return getResource(c.Resources.Requests)
+	}
+	updateMax(total, aggregateRequests(pod, allocated))
+	updateMax(total, aggregateRequests(pod, func(c *v1.Container) *si.Resource {
+		status := statuses[c.Name]
+		if status != nil && status.Resources != nil && status.Resources.Requests != nil {
+			return getResource(status.Resources.Requests)
+		}
+		return allocated(c)
+	}))
+	return total
 }
 
 // isResizeInfeasible determines if a currently in-progress pod resize is infeasible. This takes into account both the
@@ -161,15 +173,32 @@ func updateMax(left *si.Resource, right *si.Resource) {
 	}
 }
 
-func checkInitContainerRequest(pod *v1.Pod, containersResources *si.Resource, containerStatuses map[string]*v1.ContainerStatus) *si.Resource {
+// Include running sidecars in both the init peak and the steady-state total.
+// The callback returns a fresh SI resource, so its quantities can be accumulated in place.
+func aggregateRequests(pod *v1.Pod, requests func(*v1.Container) *si.Resource) *si.Resource {
+	containersResources := NewResourceBuilder().AddResource("pods", 1).Build()
+	for i := range pod.Spec.Containers {
+		for name, quantity := range requests(&pod.Spec.Containers[i]).Resources {
+			if current := containersResources.Resources[name]; current != nil {
+				current.Value += quantity.Value
+			} else {
+				containersResources.Resources[name] = quantity
+			}
+		}
+	}
+	if len(pod.Spec.InitContainers) == 0 {
+		return containersResources
+	}
+
 	initMax := NewResourceBuilder().Build()
 	var sideCarRequests *si.Resource // cumulative value of sidecar requests so far
-	for _, c := range pod.Spec.InitContainers {
-		ICResource := computeContainerResource(pod, &c, containerStatuses)
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		ICResource := requests(c)
 		// Add this container's resources to the resources for native sidecars that are already running
 		currentIC := Add(ICResource, sideCarRequests)
 		// if this is a native sidecar it keeps running: track it like that for the next init container
-		if isSideCarContainer(&c) {
+		if isSideCarContainer(c) {
 			sideCarRequests = Add(sideCarRequests, ICResource)
 		}
 		updateMax(initMax, currentIC)
