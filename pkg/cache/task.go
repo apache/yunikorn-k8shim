@@ -207,8 +207,8 @@ func (task *Task) DeleteTaskPod() error {
 	return task.context.apiProvider.GetAPIs().KubeClient.Delete(context.Background(), task.GetTaskPod())
 }
 
-func (task *Task) UpdateTaskPodStatus(pod *v1.Pod) (*v1.Pod, error) {
-	return task.context.apiProvider.GetAPIs().KubeClient.UpdateStatus(context.TODO(), pod)
+func (task *Task) UpdateTaskPodStatus(pod *v1.Pod, update func(*v1.PodStatus)) (*v1.Pod, error) {
+	return task.context.apiProvider.GetAPIs().KubeClient.UpdateStatus(context.TODO(), pod, update)
 }
 
 func (task *Task) isTerminated() bool {

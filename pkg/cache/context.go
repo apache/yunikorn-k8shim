@@ -42,6 +42,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/klog/v2"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
@@ -1544,7 +1545,9 @@ func (ctx *Context) updatePodCondition(stopCtx context.Context, task *Task, podC
 		// only update the pod when pod condition changes
 		// minimize the overhead added to the api-server/etcd
 		if ok, podCopy := task.UpdatePodCondition(podCondition); ok {
-			_, err := ctx.apiProvider.GetAPIs().KubeClient.UpdateStatus(stopCtx, podCopy)
+			_, err := ctx.apiProvider.GetAPIs().KubeClient.UpdateStatus(stopCtx, podCopy, func(status *v1.PodStatus) {
+				podutil.UpdatePodCondition(status, podCondition)
+			})
 			if err == nil {
 				return true
 			}

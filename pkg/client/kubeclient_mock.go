@@ -165,9 +165,14 @@ func (c *KubeClientMock) Create(ctx context.Context, pod *v1.Pod) (*v1.Pod, erro
 	return c.createFn(ctx, pod)
 }
 
-func (c *KubeClientMock) UpdateStatus(ctx context.Context, pod *v1.Pod) (*v1.Pod, error) {
+func (c *KubeClientMock) UpdateStatus(ctx context.Context, pod *v1.Pod, update func(*v1.PodStatus)) (*v1.Pod, error) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	// update the stored pod, as the real client updates the latest one
+	if stored, ok := c.pods[getPodKey(pod)]; ok {
+		pod = stored.DeepCopy()
+	}
+	update(&pod.Status)
 	c.pods[getPodKey(pod)] = pod
 	return c.updateStatusFn(ctx, pod)
 }
