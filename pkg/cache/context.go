@@ -1870,13 +1870,23 @@ func (ctx *Context) registerNodes(nodes []*v1.Node) ([]*v1.Node, error) {
 	for _, node := range nodes {
 		log.Log(log.ShimContext).Info("Registering node", zap.String("name", node.Name))
 		nodeStatus := node.Status
+		attributes := make(map[string]string, 3+len(node.Labels))
+		attributes[constants.DefaultNodeAttributeHostNameKey] = node.Name
+		attributes[constants.DefaultNodeAttributeRackNameKey] = constants.DefaultRackName
+		// Forward K8s node labels so pool/node selectors and downstream label-aware
+		// logic can read them via node attributes. Introduced by YUNIKORN-1550 and
+		// unintentionally removed when YUNIKORN-2780 inlined CreateUpdateRequestForNewNode.
+		for k, v := range node.Labels {
+			attributes[k] = v
+		}
+		// Expose the configured instance-type label as the InstanceType attribute so
+		// Node.GetInstanceType() returns the real value instead of UnknownInstanceType.
+		// Introduced by YUNIKORN-1549 and unintentionally removed by YUNIKORN-2780.
+		attributes[siCommon.InstanceType] = node.Labels[schedulerconf.GetSchedulerConf().InstanceTypeNodeLabelKey]
 		nodesToRegister = append(nodesToRegister, &si.NodeInfo{
-			NodeID: node.Name,
-			Action: si.NodeInfo_CREATE_DRAIN,
-			Attributes: map[string]string{
-				constants.DefaultNodeAttributeHostNameKey: node.Name,
-				constants.DefaultNodeAttributeRackNameKey: constants.DefaultRackName,
-			},
+			NodeID:              node.Name,
+			Action:              si.NodeInfo_CREATE_DRAIN,
+			Attributes:          attributes,
 			SchedulableResource: common.GetNodeResource(&nodeStatus),
 		})
 		pendingNodes[node.Name] = node
