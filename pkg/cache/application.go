@@ -709,13 +709,14 @@ func (app *Application) handleCompleteApplicationEvent() {
 
 func failTaskPodWithReasonAndMsg(task *Task, reason string, msg string) {
 	podCopy := task.GetTaskPod().DeepCopy()
-	podCopy.Status = v1.PodStatus{
-		Phase:   v1.PodFailed,
-		Reason:  reason,
-		Message: msg,
-	}
 	log.Log(log.ShimCacheApplication).Info("setting pod to failed", zap.String("podName", task.GetTaskPod().Name))
-	pod, err := task.UpdateTaskPodStatus(podCopy)
+	pod, err := task.UpdateTaskPodStatus(podCopy, func(status *v1.PodStatus) {
+		*status = v1.PodStatus{
+			Phase:   v1.PodFailed,
+			Reason:  reason,
+			Message: msg,
+		}
+	})
 	if err != nil {
 		log.Log(log.ShimCacheApplication).Error("failed to update task pod status", zap.Error(err))
 	} else {

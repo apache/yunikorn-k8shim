@@ -87,10 +87,56 @@ func TestUpdateStatusGetFailureDoesNotPanic(t *testing.T) {
 				},
 			}
 
-			updated, err := kubeClient.UpdateStatus(context.Background(), pod)
+			updated, err := kubeClient.UpdateStatus(context.Background(), pod, func(*v1.PodStatus) {})
 			tc.check(t, err)
 			assert.Equal(t, pod, updated, "on failure UpdateStatus should return the input pod")
 			assert.Equal(t, 1, getCalls, "Get failures must not be retried as conflicts")
+		})
+	}
+}
+
+func TestUpdateStatusUpdatesLatestPod(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		uid     types.UID
+		updated bool
+	}{
+		{name: "same pod", uid: "uid-1", updated: true},
+		{name: "recreated pod", uid: "uid-0", updated: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claimStatuses := []v1.PodResourceClaimStatus{{Name: "gpu", ResourceClaimName: new("pod-1-gpu")}}
+			stored := &v1.Pod{
+				TypeMeta:   apis.TypeMeta{Kind: "Pod", APIVersion: "v1"},
+				ObjectMeta: apis.ObjectMeta{Name: "pod-1", Namespace: "default", UID: "uid-1"},
+				Status:     v1.PodStatus{Phase: v1.PodPending, ResourceClaimStatuses: claimStatuses},
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					var sent v1.Pod
+					assert.NilError(t, json.NewDecoder(r.Body).Decode(&sent))
+					stored.Status = sent.Status
+				}
+				w.Header().Set("Content-Type", "application/json")
+				assert.NilError(t, json.NewEncoder(w).Encode(stored))
+			}))
+			t.Cleanup(server.Close)
+			config := &rest.Config{Host: server.URL, ContentConfig: rest.ContentConfig{ContentType: "application/json"}}
+			kubeClient := SchedulerKubeClient{clientSet: kubernetes.NewForConfigOrDie(config)}
+			pod := &v1.Pod{ObjectMeta: apis.ObjectMeta{Name: "pod-1", Namespace: "default", UID: tc.uid}}
+			condition := v1.PodCondition{Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable}
+
+			_, err := kubeClient.UpdateStatus(t.Context(), pod, func(status *v1.PodStatus) {
+				status.Conditions = append(status.Conditions, condition)
+			})
+			if !tc.updated {
+				assert.ErrorContains(t, err, "has UID uid-1")
+				assert.Equal(t, len(stored.Status.Conditions), 0, "a recreated pod must not be updated")
+				return
+			}
+			assert.NilError(t, err)
+			assert.DeepEqual(t, stored.Status.Conditions, []v1.PodCondition{condition})
+			assert.DeepEqual(t, stored.Status.ResourceClaimStatuses, claimStatuses)
 		})
 	}
 }
@@ -144,7 +190,7 @@ func TestUpdateStatusCancelledWhileAPIServerHangs(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			go func() {
-				_, err := kubeClient.UpdateStatus(ctx, pod)
+				_, err := kubeClient.UpdateStatus(ctx, pod, func(*v1.PodStatus) {})
 				done <- err
 			}()
 			<-received
