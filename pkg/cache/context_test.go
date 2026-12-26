@@ -185,6 +185,118 @@ func TestAddNodes(t *testing.T) {
 	assert.Equal(t, true, ctx.schedulerCache.GetNode(Host1) != nil)
 }
 
+// TestRegisterNodeForwardsLabelsAndInstanceType guards the expectation that K8s
+// node.Labels are copied into si.NodeInfo.Attributes and that the InstanceType
+// attribute is populated from the configured instance-type label. Without this,
+// downstream consumers that read /ws/v1/partition/.../nodes cannot filter by node
+// label and Node.GetInstanceType() returns UnknownInstanceType.
+func TestRegisterNodeForwardsLabelsAndInstanceType(t *testing.T) {
+	ctx, apiProvider := initContextAndAPIProviderForTest()
+	dispatcher.Start()
+	defer dispatcher.UnregisterAllEventHandlers()
+	defer dispatcher.Stop()
+
+	var captured *si.NodeInfo
+	apiProvider.MockSchedulerAPIUpdateNodeFn(func(request *si.NodeRequest) error {
+		// Only capture the initial registration call; enableNode later issues a
+		// DRAIN_TO_SCHEDULABLE update which has no attributes of interest here.
+		for _, n := range request.Nodes {
+			if n.Action == si.NodeInfo_CREATE_DRAIN && captured == nil {
+				captured = n
+			}
+		}
+		for _, node := range request.Nodes {
+			dispatcher.Dispatch(CachedSchedulerNodeEvent{
+				NodeID: node.NodeID,
+				Event:  NodeAccepted,
+			})
+		}
+		return nil
+	})
+
+	node := v1.Node{
+		ObjectMeta: apis.ObjectMeta{
+			Name:      Host1,
+			Namespace: Default,
+			UID:       uid1,
+			Labels: map[string]string{
+				"nodepool":                         "worker",
+				"node.kubernetes.io/instance-type": "c5.9xlarge",
+				"topology.kubernetes.io/zone":      "us-east-1a",
+			},
+		},
+	}
+
+	ctx.addNode(&node)
+
+	assert.Assert(t, captured != nil, "expected a NodeInfo_CREATE_DRAIN request to be captured by the mock")
+	attrs := captured.Attributes
+	// System-provided attributes must still be present.
+	assert.Equal(t, Host1, attrs[constants.DefaultNodeAttributeHostNameKey],
+		"hostname attribute should be set to the node name")
+	assert.Equal(t, constants.DefaultRackName, attrs[constants.DefaultNodeAttributeRackNameKey],
+		"rack-name attribute should be set to the default rack")
+	// Every K8s node.Labels entry must be forwarded verbatim.
+	assert.Equal(t, "worker", attrs["nodepool"],
+		"custom K8s node label 'nodepool' must be forwarded to NodeInfo.Attributes")
+	assert.Equal(t, "us-east-1a", attrs["topology.kubernetes.io/zone"],
+		"topology zone label must be forwarded to NodeInfo.Attributes")
+	assert.Equal(t, "c5.9xlarge", attrs["node.kubernetes.io/instance-type"],
+		"instance-type K8s label must be forwarded as a raw attribute entry as well")
+	// siCommon.InstanceType must be populated from the configured instance-type label
+	// so Node.GetInstanceType() returns the real value instead of UnknownInstanceType.
+	assert.Equal(t, "c5.9xlarge", attrs[siCommon.InstanceType],
+		"siCommon.InstanceType attribute must be populated from the configured instance-type label")
+}
+
+// TestRegisterNodeWithoutLabelsHasSystemAttributes covers the edge case where a
+// node joins with no labels at all: system attributes (hostname, rackname) must
+// still be present, InstanceType must be empty (indistinguishable from "Unknown"
+// on the core side), and registration must not panic.
+func TestRegisterNodeWithoutLabelsHasSystemAttributes(t *testing.T) {
+	ctx, apiProvider := initContextAndAPIProviderForTest()
+	dispatcher.Start()
+	defer dispatcher.UnregisterAllEventHandlers()
+	defer dispatcher.Stop()
+
+	var captured *si.NodeInfo
+	apiProvider.MockSchedulerAPIUpdateNodeFn(func(request *si.NodeRequest) error {
+		for _, n := range request.Nodes {
+			if n.Action == si.NodeInfo_CREATE_DRAIN && captured == nil {
+				captured = n
+			}
+		}
+		for _, node := range request.Nodes {
+			dispatcher.Dispatch(CachedSchedulerNodeEvent{
+				NodeID: node.NodeID,
+				Event:  NodeAccepted,
+			})
+		}
+		return nil
+	})
+
+	node := v1.Node{
+		ObjectMeta: apis.ObjectMeta{
+			Name:      Host2,
+			Namespace: Default,
+			UID:       uid2,
+			// Deliberately no Labels map - simulates a freshly-provisioned node.
+		},
+	}
+
+	ctx.addNode(&node)
+
+	assert.Assert(t, captured != nil, "expected a NodeInfo_CREATE_DRAIN request to be captured by the mock")
+	attrs := captured.Attributes
+	assert.Equal(t, Host2, attrs[constants.DefaultNodeAttributeHostNameKey])
+	assert.Equal(t, constants.DefaultRackName, attrs[constants.DefaultNodeAttributeRackNameKey])
+	// InstanceType key is set but value is the empty string when the configured
+	// instance-type label isn't on the node. Downstream GetInstanceType() treats
+	// this the same as the attribute being absent.
+	assert.Equal(t, "", attrs[siCommon.InstanceType],
+		"InstanceType attribute should be empty when the node has no instance-type label")
+}
+
 func TestUpdateNodes(t *testing.T) {
 	ctx, apiProvider := initContextAndAPIProviderForTest()
 	dispatcher.Start()
