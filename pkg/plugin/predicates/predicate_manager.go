@@ -91,21 +91,19 @@ func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.Nod
 	}
 
 	pluginErrors := make(map[string]int32)
-	finalVictims := make([]*v1.Pod, 0, len(victims))
-	// remove pods up through startIndex -- all of these are required to be removed to satisfy resource constraints
+	removed := make([]bool, len(victims))
+	// remove pods up through startIndex-1 -- Core marked these as needed for resource constraints,
+	// and Phase 2 may still reprieve them if later predicate victims freed enough capacity.
 	for i := 0; i < startIndex && i < len(victims); i++ {
-		removed, err := p.removePod(ctx, preemptingNode, stateCopy, pod, victims[i])
+		wasRemoved, err := p.removePod(ctx, preemptingNode, stateCopy, pod, victims[i])
 		if err != nil {
 			pluginErrors[err.Error()]++
 			return -1, nil, pluginErrors
 		}
-		if removed {
-			finalVictims = append(finalVictims, victims[i])
-		}
+		removed[i] = wasRemoved
 	}
 
 	// Phase 1: Forward search to find the upper bound index where predicates are satisfied
-	removed := make([]bool, len(victims))
 	maxIndex := -1
 	for i := startIndex; i < len(victims); i++ {
 		wasRemoved, err := p.removePod(ctx, preemptingNode, stateCopy, pod, victims[i])
@@ -140,12 +138,11 @@ func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.Nod
 	}
 
 	// Phase 2: Reprieve verification
-	// Pods from 0 to startIndex-1 were required for physical resource constraints.
-	// We attempt to reprieve candidate pods from maxIndex down to startIndex in reverse order (from highest
+	// Attempt to reprieve candidate pods from maxIndex down to 0 in reverse order (from highest
 	// priority down to lowest). If filter plugins still pass when a candidate is added back, that pod is
 	// reprieved (spared from eviction).
-	unreprievedVictims := make([]*v1.Pod, 0, maxIndex-startIndex+1)
-	for j := maxIndex; j >= startIndex; j-- {
+	unreprievedVictims := make([]*v1.Pod, 0, maxIndex+1)
+	for j := maxIndex; j >= 0; j-- {
 		if !removed[j] {
 			continue
 		}
@@ -168,7 +165,8 @@ func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.Nod
 		}
 	}
 
-	// Append unreprieved predicate victims (including tipping victim victims[maxIndex]) in original ascending order
+	// Return unreprieved victims (including tipping victim victims[maxIndex]) in original ascending order
+	finalVictims := make([]*v1.Pod, 0, len(unreprievedVictims))
 	for k := len(unreprievedVictims) - 1; k >= 0; k-- {
 		finalVictims = append(finalVictims, unreprievedVictims[k])
 	}

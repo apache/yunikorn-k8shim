@@ -336,19 +336,17 @@ func TestPreemptionFilter_InterPodAntiAffinity(t *testing.T) {
 	originalFilterErr := predicateManager.Filter(pod, nodeInfo, cycleState, true)
 	assert.Assert(t, originalFilterErr != nil, "Original cycleState should remain unmodified")
 
-	// PreemptionFilter with startIndex > 0 (earlier resource victims removed)
+	// PreemptionFilter with startIndex > 0 (resource-victim is reprieved when removing victim alone suffices)
 	indexStartIndex, startIndexVictims, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{resourceVictim, victim}, 1)
 	assert.Equal(t, indexStartIndex, 1, "PreemptionFilter should succeed with startIndex > 0")
 	assert.Equal(t, len(pluginErrors), 0, "wrong number of victim error")
-	assert.Equal(t, len(startIndexVictims), 2)
-	assert.Equal(t, startIndexVictims[0].Name, "resource-victim")
-	assert.Equal(t, startIndexVictims[1].Name, "victim")
+	assert.DeepEqual(t, startIndexVictims, []*v1.Pod{victim})
 
-	// PreemptionFilter with nil victim before startIndex (must not include nil in final victims)
+	// PreemptionFilter with nil victim before startIndex (must skip nil and reprieve unneeded resource-victim)
 	indexNilMandatory, nilMandatoryVictims, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nil, resourceVictim, victim}, 2)
 	assert.Equal(t, indexNilMandatory, 2, "PreemptionFilter should skip nil victims before startIndex")
 	assert.Equal(t, len(pluginErrors), 0, "wrong number of victim error")
-	assert.DeepEqual(t, nilMandatoryVictims, []*v1.Pod{resourceVictim, victim})
+	assert.DeepEqual(t, nilMandatoryVictims, []*v1.Pod{victim})
 
 	// PreemptionFilter with nil victim (handling concurrent pod deletion in cache)
 	indexNil, nilVictims, pluginErrors := predicateManager.PreemptionFilter(pod, nodeInfo, cycleState, []*v1.Pod{nil, victim}, 0)
@@ -406,9 +404,11 @@ func newLabeledVictimPod(name, appLabel string, cpu int64) *v1.Pod {
 	return pod
 }
 
+//nolint:funlen // Table-driven test scenarios kept co-located for readability.
 func TestPreemptionFilter_Reprieve(t *testing.T) {
 	tests := []struct {
 		name                string
+		nodeCPU             int64
 		victims             []*v1.Pod
 		onNodeStart         int
 		startIndex          int
@@ -416,7 +416,20 @@ func TestPreemptionFilter_Reprieve(t *testing.T) {
 		expectedVictimNames []string
 	}{
 		{
-			name: "reprieve innocent victims with resource victim",
+			name:    "reprieve innocent victims with tight resource constraint",
+			nodeCPU: 1000,
+			victims: []*v1.Pod{
+				newLabeledVictimPod("pod0", "safe0", 400),
+				newLabeledVictimPod("pod1", "safe1", 400),
+				newLabeledVictimPod("pod2", "conflict", 200),
+			},
+			startIndex:          1,
+			expectedIndex:       2,
+			expectedVictimNames: []string{"pod0", "pod2"},
+		},
+		{
+			name:    "reprieve innocent victims including index before startIndex when slack exists",
+			nodeCPU: 2000,
 			victims: []*v1.Pod{
 				newLabeledVictimPod("pod0", "safe0", 100),
 				newLabeledVictimPod("pod1", "safe1", 100),
@@ -425,10 +438,11 @@ func TestPreemptionFilter_Reprieve(t *testing.T) {
 			},
 			startIndex:          1,
 			expectedIndex:       3,
-			expectedVictimNames: []string{"pod0", "pod3"},
+			expectedVictimNames: []string{"pod3"},
 		},
 		{
-			name: "reprieve all innocent with startIndex zero",
+			name:    "reprieve all innocent with startIndex zero",
+			nodeCPU: 2000,
 			victims: []*v1.Pod{
 				newLabeledVictimPod("pod0", "safe0", 100),
 				newLabeledVictimPod("pod1", "safe1", 100),
@@ -439,7 +453,8 @@ func TestPreemptionFilter_Reprieve(t *testing.T) {
 			expectedVictimNames: []string{"pod2"},
 		},
 		{
-			name: "reprieve innocent between multiple violators",
+			name:    "reprieve innocent between multiple violators",
+			nodeCPU: 2000,
 			victims: []*v1.Pod{
 				newLabeledVictimPod("pod0", "safe0", 100),
 				newLabeledVictimPod("pod1", "conflict", 100),
@@ -451,7 +466,8 @@ func TestPreemptionFilter_Reprieve(t *testing.T) {
 			expectedVictimNames: []string{"pod1", "pod3"},
 		},
 		{
-			name: "skip ghost victim not present on node",
+			name:    "skip ghost victim not present on node",
+			nodeCPU: 2000,
 			victims: []*v1.Pod{
 				newLabeledVictimPod("podA", "conflict", 100),
 				newLabeledVictimPod("podB", "conflict", 100),
@@ -477,8 +493,8 @@ func TestPreemptionFilter_Reprieve(t *testing.T) {
 					Labels: map[string]string{v1.LabelHostname: testNodeName},
 				},
 				Status: v1.NodeStatus{
-					Capacity:    makeResources(2000, 2000000000, 10, 0, 0, 0),
-					Allocatable: makeResources(2000, 2000000000, 10, 0, 0, 0),
+					Capacity:    makeResources(tt.nodeCPU, 2000000000, 10, 0, 0, 0),
+					Allocatable: makeResources(tt.nodeCPU, 2000000000, 10, 0, 0, 0),
 				},
 			}
 			nodeInfo := framework.NewNodeInfo(tt.victims[tt.onNodeStart:]...)
