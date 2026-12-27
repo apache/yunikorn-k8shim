@@ -805,6 +805,11 @@ func TestGetPodResourceRedistributedRequests(t *testing.T) {
 		}}
 		p.Spec.Containers[1].Resources = requests("2", "2Gi")
 		check(t, p, 1000, 1024)
+
+		// The app has an allocation but no applied resources yet.
+		p.Status.ContainerStatuses[1].Resources = nil
+		p.Status.ContainerStatuses[1].AllocatedResources = requests("500m", "512Mi").Requests
+		check(t, p, 750, 768)
 	})
 	t.Run("memory only", func(t *testing.T) {
 		p := pod.DeepCopy()
