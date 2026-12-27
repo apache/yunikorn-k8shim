@@ -57,3 +57,9 @@ func TestClientSet(t *testing.T) {
 	cs2 := handle.ClientSet()
 	assert.Equal(t, cs, cs2, "wrong clientset")
 }
+
+func TestGetPodInPreBind(t *testing.T) {
+	clientSet := ClientSet()
+	handle := NewFrameworkHandle(Lister(), InformerFactory(clientSet), clientSet, test.NewCSIManagerMock(client.NewMockedAPIProvider(false).GetAPIs().CSINodeInformer.Lister()), SharedDRAManager())
+	assert.Assert(t, handle.GetPodInPreBind("pod-uid") == nil, "no pod is expected in PreBind")
+}

@@ -62,8 +62,8 @@ func (p frameworkHandle) AddPodInPreBind(uid types.UID, cancel context.CancelCau
 	log.Log(log.ShimFramework).Fatal("BUG: Should not be used by plugins")
 }
 
+// The shim keeps no PreBind registry. VolumeBinding queries it from k8s 1.38 on.
 func (p frameworkHandle) GetPodInPreBind(uid types.UID) fwk.PodInPreBind {
-	log.Log(log.ShimFramework).Fatal("BUG: Should not be used by plugins")
 	return nil
 }
 
