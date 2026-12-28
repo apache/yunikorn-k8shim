@@ -952,6 +952,7 @@ func TestGangMemberWithClaimOnOtherNode(t *testing.T) {
 	claim, err := clientSet.ResourceV1().ResourceClaims("default").Get(ctx.Background(), "gpu", apis.GetOptions{})
 	assert.NilError(t, err)
 	assert.Assert(t, claim.Status.Allocation == nil, "the member got a device that is in use: %v", claim.Status.Allocation)
+	assert.Assert(t, rolledBack, "the member was bound")
 }
 
 func TestPodWithUnboundPVC(t *testing.T) {
@@ -1026,6 +1027,9 @@ func TestTwoPodsWithOnePV(t *testing.T) {
 		return false, nil, nil
 	})
 	bindClaimsOnClaimRef(clientSet)
+	recorder := k8sEvents.NewFakeRecorder(1024)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
 	assert.NilError(t, cluster.start(), "failed to start cluster")
 	defer cluster.stop()
 	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
@@ -1044,7 +1048,11 @@ func TestTwoPodsWithOnePV(t *testing.T) {
 	}
 	// the other pod sees the PV assumed for the first one, so the core finds no volume for it
 	err = utils.WaitForCondition(func() bool {
-		ask := cluster.getApplicationFromCore(otherApp, partitionName).GetAllocationAsk(otherTask)
+		app := cluster.getApplicationFromCore(otherApp, partitionName)
+		if app == nil {
+			return false
+		}
+		ask := app.GetAllocationAsk(otherTask)
 		return ask != nil && slices.ContainsFunc(ask.GetAllocationLog(), func(entry *objects.AllocationLogEntry) bool {
 			return strings.Contains(entry.Message, "persistent volumes")
 		})
@@ -1052,6 +1060,11 @@ func TestTwoPodsWithOnePV(t *testing.T) {
 	assert.NilError(t, err, "the core did not reject the other pod for the volume")
 	assert.Assert(t, !podBound(&cluster, otherApp, otherTask), "both pods were bound")
 	assert.Equal(t, claimRefs.Load(), int32(1), "the PV should get one claim reference")
+	// the Filter has to stop the other pod, not a failed Reserve
+	for len(recorder.Events) > 0 {
+		event := <-recorder.Events
+		assert.Assert(t, !strings.Contains(event, "PodVolumesBindFailure"), "a volume bind failed: %s", event)
+	}
 }
 
 func TestPodWithUnboundPVCBindTimeout(t *testing.T) {
