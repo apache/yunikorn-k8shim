@@ -19,13 +19,23 @@
 package client
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"gotest.tools/v3/assert"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sversion "k8s.io/apimachinery/pkg/version"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/kubernetes/fake"
+	cgotesting "k8s.io/client-go/testing"
+	"k8s.io/kubernetes/pkg/features"
 
 	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
+	"github.com/apache/yunikorn-k8shim/pkg/conf"
 )
 
 const (
@@ -97,4 +107,35 @@ func getClients() *Clients {
 		DeviceClassesInformer:          NewMockedDeviceClassesInformer(),
 		testMode:                       true,
 	}
+}
+
+// TestServerVersionReadOnce verifies that a later failing read does not change which features are enabled.
+func TestServerVersionReadOnce(t *testing.T) {
+	kubeClient := NewKubeClientMock(false)
+	clientSet, ok := kubeClient.GetClientSet().(*fake.Clientset)
+	assert.Assert(t, ok)
+	discovery, ok := clientSet.Discovery().(*fakediscovery.FakeDiscovery)
+	assert.Assert(t, ok)
+	discovery.FakedServerVersion = &k8sversion.Info{Major: "1", Minor: "37"}
+	clients := &Clients{KubeClient: kubeClient}
+	assert.Assert(t, clients.IsFeatureEnabled(features.DynamicResourceAllocation))
+	clientSet.PrependReactor("get", "version", func(cgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("unavailable")
+	})
+	assert.Assert(t, clients.IsFeatureEnabled(features.DynamicResourceAllocation))
+}
+
+func TestNewAPIFactoryWithoutServerVersion(t *testing.T) {
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	assert.NilError(t, os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: "http://127.0.0.1:1"}}]
+contexts: [{name: c, context: {cluster: c, user: u}}]
+current-context: c
+users: [{name: u, user: {}}]
+`), 0o600))
+	// inside a pod the in-cluster config would win over the kubeconfig
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	_, err := NewAPIFactory(nil, &conf.SchedulerConf{KubeConfig: kubeconfig}, false)
+	assert.ErrorContains(t, err, "failed to read the server version")
 }

@@ -19,6 +19,7 @@
 package client
 
 import (
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -75,6 +76,9 @@ type Clients struct {
 	// volume binder handles PV/PVC related operations
 	VolumeBinder volumebinding.SchedulerVolumeBinder
 	testMode     bool
+
+	// serverVersion is set by the first successful read, so that every feature check sees the same version.
+	serverVersion atomic.Pointer[version.Version]
 }
 
 func (c *Clients) WaitForSync() {
@@ -173,6 +177,9 @@ func (c *Clients) IsFeatureEnabled(fName featuregate.Feature) bool {
 }
 
 func (c *Clients) getServerVersion() (*version.Version, error) {
+	if serverVersion := c.serverVersion.Load(); serverVersion != nil {
+		return serverVersion, nil
+	}
 	log.Log(log.ShimClient).Debug("Detected client-go version",
 		zap.String("emulatedVersion", feature.DefaultMutableFeatureGate.EmulationVersion().String()),
 		zap.String("minCompatibilityVersion", feature.DefaultMutableFeatureGate.MinCompatibilityVersion().String()))
@@ -185,5 +192,9 @@ func (c *Clients) getServerVersion() (*version.Version, error) {
 	log.Log(log.ShimClient).Info("Using server version",
 		zap.String("major", serverVersion.Major),
 		zap.String("minor", serverVersion.Minor))
-	return version.ParseMajorMinor(serverVersion.Major + "." + serverVersion.Minor)
+	parsed, err := version.ParseMajorMinor(serverVersion.Major + "." + serverVersion.Minor)
+	if err == nil {
+		c.serverVersion.Store(parsed)
+	}
+	return parsed, err
 }
