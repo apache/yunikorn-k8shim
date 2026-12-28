@@ -446,8 +446,9 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 // a failed volume Reserve.
 func TestUpdateAllocation_DelayedRollbackDoesNotBlock(t *testing.T) {
 	task, pm, apiProvider := newDRAReserveTest(t, false, TaskStates().Scheduling)
-	pm.prepareErr = &predicates.PluginError{Plugin: names.VolumeBinding, Message: "conflict"}
-	var released atomic.Bool
+	pm.reserveErr = &predicates.PluginError{Plugin: names.VolumeBinding, Message: "conflict"}
+	var unreserved, released atomic.Bool
+	pm.unreserveFn = func(*v1.Pod, *framework.CycleState, string) { unreserved.Store(true) }
 	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
 		if request.Releases != nil {
 			released.Store(true)
@@ -460,6 +461,7 @@ func TestUpdateAllocation_DelayedRollbackDoesNotBlock(t *testing.T) {
 	})
 
 	assert.NilError(t, err)
+	assert.Assert(t, unreserved.Load(), "Unreserve should run before the delay")
 	assert.Assert(t, !released.Load(), "the core waited for the delayed rollback")
 	assert.NilError(t, utils.WaitForCondition(released.Load, 10*time.Millisecond, 5*time.Second), "no rollback")
 }
@@ -1125,6 +1127,7 @@ type mockPredicateManager struct {
 	failPreBind          bool
 	preBindErr           error                 // returned by PreBind if set
 	prepareErr           error                 // returned by PrepareReserve if set
+	reserveErr           error                 // returned by Reserve if set
 	prepared             *framework.CycleState // the cycle state PrepareReserve returns, a new one if nil
 	prepareFn            func(pod *v1.Pod, node *framework.NodeInfo)
 	reserveFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
@@ -1178,7 +1181,7 @@ func (m *mockPredicateManager) Reserve(pod *v1.Pod, cycleState *framework.CycleS
 	if m.failReserve {
 		return errors.New("fail reserve")
 	}
-	return nil
+	return m.reserveErr
 }
 
 func (m *mockPredicateManager) PreBind(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error {
