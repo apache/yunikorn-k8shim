@@ -1480,6 +1480,14 @@ func TestDisableUnsupportedDRAFeatures(t *testing.T) {
 	DisableUnsupportedDRAFeatures(gate)
 	assert.Assert(t, gate.Enabled(features.DRAExtendedResource), "DRAExtendedResource turned off")
 	assert.Assert(t, !gate.Enabled(features.DRADeviceBindingConditions), "DRADeviceBindingConditions not turned off")
+
+	// a locked gate cannot be turned off, and that must not stop the shim
+	locked := featuregate.FeatureSpec{Default: true, PreRelease: featuregate.GA, LockToDefault: true}
+	gate = featuregate.NewFeatureGate()
+	err = gate.Add(map[featuregate.Feature]featuregate.FeatureSpec{features.DRADeviceBindingConditions: locked})
+	assert.NilError(t, err, "failed to add the locked feature")
+	DisableUnsupportedDRAFeatures(gate)
+	assert.Assert(t, gate.Enabled(features.DRADeviceBindingConditions), "locked DRADeviceBindingConditions turned off")
 }
 
 func TestRunGeneralPredicates(t *testing.T) {
