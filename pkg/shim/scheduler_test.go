@@ -1113,6 +1113,46 @@ func TestPodDeletedWhileVolumeBindFails(t *testing.T) {
 	assert.Equal(t, attempts.Load(), int32(1))
 }
 
+func TestDaemonSetPodWithUnreachablePV(t *testing.T) {
+	// the pod requires node-1, but the PV of its bound claim can only be used on node-2
+	pod := asDaemonSetPod(podWithPVC("app0001", "task0001", "data"), "node-1")
+	pvc, pv := boundPVC("data")
+	pv.Spec.NodeAffinity = &v1.VolumeNodeAffinity{Required: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+		MatchExpressions: []v1.NodeSelectorRequirement{{Key: "kubernetes.io/hostname", Operator: v1.NodeSelectorOpIn, Values: []string{"node-2"}}},
+	}}}}
+	cluster := MockScheduler{}
+	cluster.initWithObjects(t, pvc, pv, pod.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})
+	recorder := k8sEvents.NewFakeRecorder(1024)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+	var rollbacks []time.Time
+	rolledBack := func() bool {
+		for len(recorder.Events) > 0 {
+			if strings.Contains(<-recorder.Events, "PodVolumesBindFailure") {
+				rollbacks = append(rollbacks, time.Now())
+			}
+		}
+		return len(rollbacks) >= 2
+	}
+
+	cluster.AddPod(pod)
+
+	assert.NilError(t, utils.WaitForCondition(rolledBack, 10*time.Millisecond, 10*time.Second), "the pod was not rolled back twice")
+	waited := rollbacks[1].Sub(rollbacks[0])
+	assert.Assert(t, waited >= 1900*time.Millisecond, "the second rollback came after %v, expected about 2s", waited)
+	// the third Reserve has failed by now, and its rollback waits 4s
+	time.Sleep(500 * time.Millisecond)
+	cluster.DeletePod(pod)
+	time.Sleep(5 * time.Second)
+	rollbacks = nil
+	rolledBack()
+	assert.Equal(t, len(rollbacks), 0, "the deleted pod was rolled back")
+}
+
 func createTestPod(queue string, appID string, taskID string, taskResource *si.Resource) *v1.Pod {
 	containers := make([]v1.Container, 0)
 	c1Resources := make(map[v1.ResourceName]resource.Quantity)

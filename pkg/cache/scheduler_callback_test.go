@@ -34,6 +34,7 @@ import (
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 
 	"github.com/apache/yunikorn-k8shim/pkg/cache/external"
 	"github.com/apache/yunikorn-k8shim/pkg/client"
@@ -439,6 +440,28 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 			assert.Equal(t, tc.finalState, task.GetTaskState(), "unexpected task state")
 		})
 	}
+}
+
+// TestUpdateAllocation_DelayedRollbackDoesNotBlock verifies that the core does not wait for the rollback that follows
+// a failed volume Reserve.
+func TestUpdateAllocation_DelayedRollbackDoesNotBlock(t *testing.T) {
+	task, pm, apiProvider := newDRAReserveTest(t, false, TaskStates().Scheduling)
+	pm.prepareErr = &predicates.PluginError{Plugin: names.VolumeBinding, Message: "conflict"}
+	var released atomic.Bool
+	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+		if request.Releases != nil {
+			released.Store(true)
+		}
+		return nil
+	})
+
+	err := NewAsyncRMCallback(task.context, t.Context()).UpdateAllocation(&si.AllocationResponse{
+		New: []*si.Allocation{{ApplicationID: appID1, AllocationKey: taskUID1, NodeID: fakeNodeName}},
+	})
+
+	assert.NilError(t, err)
+	assert.Assert(t, !released.Load(), "the core waited for the delayed rollback")
+	assert.NilError(t, utils.WaitForCondition(released.Load, 10*time.Millisecond, 5*time.Second), "no rollback")
 }
 
 func TestUpdateAllocation_AllocationRejected(t *testing.T) {
@@ -1101,6 +1124,7 @@ type mockPredicateManager struct {
 	failReserve          bool
 	failPreBind          bool
 	preBindErr           error                 // returned by PreBind if set
+	prepareErr           error                 // returned by PrepareReserve if set
 	prepared             *framework.CycleState // the cycle state PrepareReserve returns, a new one if nil
 	prepareFn            func(pod *v1.Pod, node *framework.NodeInfo)
 	reserveFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
@@ -1137,6 +1161,9 @@ func (m *mockPredicateManager) PrepareReserve(pod *v1.Pod, node *framework.NodeI
 	}
 	if m.failPrepareReserve {
 		return nil, errors.New("fail prepare reserve")
+	}
+	if m.prepareErr != nil {
+		return nil, m.prepareErr
 	}
 	if m.prepared != nil {
 		return m.prepared, nil

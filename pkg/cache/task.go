@@ -45,7 +45,7 @@ import (
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
 
-// retryBackoff controls the retry schedule for binding the pod to a node, and the delays after failed volume binds.
+// retryBackoff controls the retry schedule for binding the pod to a node, and the delays after volume failures.
 // Declared as a package variable so tests can shorten it.
 var retryBackoff = wait.Backoff{
 	Steps:    8, // total time is 1 + 2 + 4 + 8 + 16 + 30 + 30 + 30 = 121 seconds
@@ -78,7 +78,7 @@ type Task struct {
 	resource        *si.Resource
 	pod             *v1.Pod
 	reservation     *reservation
-	// volumeBindBackoff delays the rollbacks of failed volume binds, nil until one is delayed
+	// volumeBindBackoff delays the rollbacks after volume failures, nil until one is delayed
 	volumeBindBackoff *wait.Backoff
 
 	lock *locking.RWMutex
@@ -704,7 +704,8 @@ func needsReserve(pod *v1.Pod) bool {
 	})
 }
 
-// volumeBindDelay returns how long to wait before rolling back a failed volume bind, longer after each failure.
+// volumeBindDelay returns how long to wait before rolling back after volumes failed in Reserve or PreBind, longer
+// after each failure.
 // Errors from waiting for the binding, which start with "binding volumes:", are not delayed.
 // This function must be called with the task lock held.
 func (task *Task) volumeBindDelay(err error) time.Duration {
@@ -732,13 +733,14 @@ func bindFailure(pod *v1.Pod, err error) (string, string) {
 	return "PodVolumesBindFailure", "volumes"
 }
 
-// rollbackOnReserveFailure rolls back an allocation whose Reserve failed in UpdateAllocation. The task state
-// is left alone: the task never left Scheduling for this allocation, and may have completed since.
-// Must be called without holding the task lock.
+// rollbackOnReserveFailure rolls back an allocation whose Reserve failed in UpdateAllocation, after a delay if the
+// volumes failed. The task state is left alone: the task never left Scheduling for this allocation, and may have
+// completed since. Must be called without holding the task lock.
 func (task *Task) rollbackOnReserveFailure(allocationKey, nodeID string, cycleState *framework.CycleState, err error) {
 	task.lock.Lock()
 	alias := task.alias
 	podCopy, appID, partition := task.clearAllocation()
+	delay := task.volumeBindDelay(err)
 	task.lock.Unlock()
 
 	// even a failed Reserve can leave in-flight allocations, which must be released before returning to the core
@@ -747,8 +749,20 @@ func (task *Task) rollbackOnReserveFailure(allocationKey, nodeID string, cycleSt
 	}
 	task.context.schedulerCache.DeleteCycleState(podCopy)
 	reason, msg := bindFailure(podCopy, err)
-	task.rollbackAllocation(podCopy, appID, partition, allocationKey, reason,
-		fmt.Sprintf("Failed to bind %s for %s on node %s, it will be retried", msg, alias, nodeID))
+	rollback := func() {
+		task.rollbackAllocation(podCopy, appID, partition, allocationKey, reason,
+			fmt.Sprintf("Failed to bind %s for %s on node %s, it will be retried", msg, alias, nodeID))
+	}
+	if delay == 0 {
+		rollback()
+		return
+	}
+	// the core waits for this call, so the delayed rollback runs on a timer
+	time.AfterFunc(delay, func() {
+		if !task.isTerminated() {
+			rollback()
+		}
+	})
 }
 
 // deleteReservation undoes a Reserve that no bind will use.
