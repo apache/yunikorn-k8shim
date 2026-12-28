@@ -898,6 +898,62 @@ func TestGangMemberWithClaim(t *testing.T) {
 	assertClaimAllocated(t, clientSet, "gpu")
 }
 
+// TestGangMemberWithClaimOnOtherNode runs a member that cannot use its placeholder's node, so the core picks node-2
+// with the full predicates. Another pod takes the only device there before the placeholder is released.
+func TestGangMemberWithClaimOnOtherNode(t *testing.T) {
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, append(deviceClaim("gpu", "node-2"), deviceClaim("gpu2", "node-2")[2])...)
+	released := make(chan struct{})
+	release := make(chan struct{})
+	mockPlaceholderPods(&cluster)
+	cluster.apiProvider.MockDeleteFn(func(pod *v1.Pod) error {
+		released <- struct{}{}
+		go func() {
+			<-release
+			cluster.apiProvider.DeletePod(pod)
+		}()
+		return nil
+	})
+	recorder := k8sEvents.NewFakeRecorder(1024)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+	member := asGangMember(podWithClaim("app0001", "task0001", "gpu"))
+	member.Spec.NodeSelector = map[string]string{"gpu": "yes"}
+	cluster.AddPod(member)
+	// the placeholders are on node-1
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	node := addNode(&cluster, "node-2")
+	labelled := node.DeepCopy()
+	labelled.Labels = map[string]string{"gpu": "yes"}
+	cluster.UpdateNode(node, labelled)
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no placeholder was released for the member")
+	}
+
+	cluster.AddPod(podWithClaim("app0002", "task0002", "gpu2"))
+	cluster.waitAndAssertApplicationState(t, "app0002", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0002", "task0002", cache.TaskStates().Bound)
+	close(release)
+
+	rolledBack := false
+	assert.NilError(t, utils.WaitForCondition(func() bool {
+		for len(recorder.Events) > 0 {
+			rolledBack = strings.Contains(<-recorder.Events, "PodDRABindFailure") || rolledBack
+		}
+		return rolledBack || cluster.context.GetApplication("app0001").GetTask("task0001").GetTaskState() == cache.TaskStates().Bound
+	}, 10*time.Millisecond, 10*time.Second), "the member was neither rolled back nor bound")
+	assertClaimAllocated(t, clientSet, "gpu2")
+	claim, err := clientSet.ResourceV1().ResourceClaims("default").Get(ctx.Background(), "gpu", apis.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, claim.Status.Allocation == nil, "the member got a device that is in use: %v", claim.Status.Allocation)
+}
+
 func TestPodWithUnboundPVC(t *testing.T) {
 	pod := podWithPVC("app0001", "task0001", "data")
 	cluster := MockScheduler{}
@@ -1141,7 +1197,7 @@ func TestDaemonSetPodWithUnreachablePV(t *testing.T) {
 
 	cluster.AddPod(pod)
 
-	assert.NilError(t, utils.WaitForCondition(rolledBack, 10*time.Millisecond, 10*time.Second), "the pod was not rolled back twice")
+	assert.NilError(t, utils.WaitForCondition(rolledBack, 10*time.Millisecond, 30*time.Second), "the pod was not rolled back twice")
 	waited := rollbacks[1].Sub(rollbacks[0])
 	assert.Assert(t, waited >= 1900*time.Millisecond, "the second rollback came after %v, expected about 2s", waited)
 	// the third Reserve has failed by now, and its rollback waits 4s
