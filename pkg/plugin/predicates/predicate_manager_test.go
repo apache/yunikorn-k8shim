@@ -21,6 +21,7 @@ package predicates
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -3093,6 +3094,12 @@ func TestNewPredicateManagerReservePlugins(t *testing.T) {
 			assert.DeepEqual(t, pluginNames(*p.preBindPlugins), tc.want)
 			assert.DeepEqual(t, pluginNames(*p.reservePreFilters), tc.want)
 			assert.DeepEqual(t, pluginNames(*p.reserveFilters), tc.want)
+			// Reserve has to see what Filter sees, so both use the same plugin instance
+			for _, reserve := range *p.reservePlugins {
+				assert.Assert(t, slices.ContainsFunc(*p.allocationFilters, func(filter fwk.FilterPlugin) bool {
+					return fwk.Plugin(filter) == fwk.Plugin(reserve)
+				}), "%s is not the instance used by Filter", reserve.Name())
+			}
 		})
 	}
 }
