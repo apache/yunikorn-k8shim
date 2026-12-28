@@ -20,9 +20,11 @@ package shim
 
 import (
 	ctx "context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1042,6 +1044,73 @@ func TestPodWithUnboundPVCBindTimeout(t *testing.T) {
 	assert.Assert(t, claimRefTime.Load() != 0, "PreBind did not set the claim reference on the PV")
 	waited := time.Since(time.Unix(0, claimRefTime.Load()))
 	assert.Assert(t, waited >= 900*time.Millisecond, "PreBind gave up after %v, before the timeout", waited)
+}
+
+func TestPodWithUnboundPVCBindFailure(t *testing.T) {
+	pod := podWithPVC("app0001", "task0001", "data")
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, append(unboundPVC("data"), pod.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})...)
+	bindClaimsOnClaimRef(clientSet)
+	// rejects the first two writes of the claim reference, before the reactor that binds the claim runs
+	var lock sync.Mutex
+	var attempts []time.Time
+	clientSet.PrependReactor("update", "persistentvolumes", func(cgotesting.Action) (bool, apiruntime.Object, error) {
+		lock.Lock()
+		defer lock.Unlock()
+		attempts = append(attempts, time.Now())
+		if len(attempts) <= 2 {
+			return true, nil, errors.New("rejected by the test")
+		}
+		return false, nil, nil
+	})
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+
+	cluster.AddPod(pod)
+
+	cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
+	cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
+	assertClaimVolume(t, clientSet, "data", "pv-data")
+	lock.Lock()
+	defer lock.Unlock()
+	assert.Equal(t, len(attempts), 3)
+	for i, wait := range []time.Duration{time.Second, 2 * time.Second} {
+		waited := attempts[i+1].Sub(attempts[i])
+		assert.Assert(t, waited >= wait, "attempt %d came after %v, expected at least %v", i+2, waited, wait)
+	}
+}
+
+func TestPodDeletedWhileVolumeBindFails(t *testing.T) {
+	pod := podWithPVC("app0001", "task0001", "data")
+	cluster := MockScheduler{}
+	clientSet := cluster.initWithObjects(t, append(unboundPVC("data"), pod.DeepCopy(), &v1.Node{Name: "node-1", ResourceVersion: "1"})...)
+	var attempts atomic.Int32
+	clientSet.PrependReactor("update", "persistentvolumes", func(cgotesting.Action) (bool, apiruntime.Object, error) {
+		attempts.Add(1)
+		return true, nil, errors.New("rejected by the test")
+	})
+	recorder := k8sEvents.NewFakeRecorder(1024)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+	assert.NilError(t, cluster.start(), "failed to start cluster")
+	defer cluster.stop()
+	assert.NilError(t, cluster.updateConfig(configData, nil), "update config failed")
+	addNode(&cluster, "node-1")
+	cluster.AddPod(pod)
+	err := utils.WaitForCondition(func() bool { return attempts.Load() == 1 }, 10*time.Millisecond, 10*time.Second)
+	assert.NilError(t, err, "PreBind did not write the claim reference")
+
+	cluster.DeletePod(pod)
+
+	// past the wait before the rollback, which a deleted pod does not need
+	time.Sleep(2 * time.Second)
+	for len(recorder.Events) > 0 {
+		event := <-recorder.Events
+		assert.Assert(t, !strings.Contains(event, "PodVolumesBindFailure"), "the deleted pod was rolled back: %s", event)
+	}
+	assert.Equal(t, attempts.Load(), int32(1))
 }
 
 func createTestPod(queue string, appID string, taskID string, taskResource *si.Resource) *v1.Pod {

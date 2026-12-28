@@ -1100,6 +1100,7 @@ type mockPredicateManager struct {
 	failPrepareReserve   bool
 	failReserve          bool
 	failPreBind          bool
+	preBindErr           error                 // returned by PreBind if set
 	prepared             *framework.CycleState // the cycle state PrepareReserve returns, a new one if nil
 	prepareFn            func(pod *v1.Pod, node *framework.NodeInfo)
 	reserveFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
@@ -1159,6 +1160,9 @@ func (m *mockPredicateManager) PreBind(pod *v1.Pod, cycleState *framework.CycleS
 	}
 	if m.failPreBind {
 		return errors.New("fail preBind")
+	}
+	if m.preBindErr != nil {
+		return m.preBindErr
 	}
 	return nil
 }

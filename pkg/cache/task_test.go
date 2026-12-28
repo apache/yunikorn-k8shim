@@ -1396,6 +1396,78 @@ func TestNeedsReserve(t *testing.T) {
 	}
 }
 
+// TestRescheduleOnBindFailure_CompletedTask verifies that a task which ended during the bind is not rolled back:
+// its allocation is released already, only the Reserve is undone.
+func TestRescheduleOnBindFailure_CompletedTask(t *testing.T) {
+	mockedContext, apiProvider := initContextAndAPIProviderForTest()
+	var released atomic.Bool
+	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+		released.Store(true)
+		return nil
+	})
+	task := newRollbackTask(mockedContext, taskUID1, fakeNodeName)
+	task.pod.Spec.Volumes = []v1.Volume{{Name: "data", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}
+	task.sm.SetState(TaskStates().Completed)
+	pm := NewMockPredicateManager(false, false, false, false, false)
+	mockedContext.predManager = pm
+	unreserved := false
+	pm.unreserveFn = func(_ *v1.Pod, _ *framework.CycleState, _ string) { unreserved = true }
+
+	task.rescheduleOnBindFailure(taskUID1, fakeNodeName, framework.NewCycleState(), "PodBindFailure", "bind failed, it will be retried")
+
+	assert.Equal(t, TaskStates().Completed, task.GetTaskState(), "a completed task should stay completed")
+	assert.Assert(t, unreserved, "the Reserve should be undone")
+	assert.Assert(t, !released.Load(), "no release request should be sent")
+}
+
+// TestPostTaskAllocatedUnreserveBeforeDelay verifies that a failed volume PreBind undoes the Reserve before the wait,
+// so that its devices are free while the rollback is pending.
+func TestPostTaskAllocatedUnreserveBeforeDelay(t *testing.T) {
+	original := retryBackoff
+	retryBackoff = wait.Backoff{Steps: 1, Duration: time.Second}
+	defer func() { retryBackoff = original }()
+	dispatcher.Start()
+	defer dispatcher.Stop()
+	task, pm, apiProvider := newDRAReserveTest(t, false, TaskStates().Scheduling)
+	setReservation(task, framework.NewCycleState(), fakeNodeName)
+	pm.preBindErr = &predicates.PluginError{Plugin: names.VolumeBinding, Message: "rejected"}
+	var unreserved, released atomic.Int64
+	pm.unreserveFn = func(*v1.Pod, *framework.CycleState, string) { unreserved.CompareAndSwap(0, time.Now().UnixNano()) }
+	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+		if request.Releases != nil {
+			released.CompareAndSwap(0, time.Now().UnixNano())
+		}
+		return nil
+	})
+
+	err := task.handle(NewAllocateTaskEvent(task.application.applicationID, task.taskID, taskUID1, fakeNodeName))
+	assert.NilError(t, err, "failed to handle AllocateTask event")
+
+	err = utils.WaitForCondition(func() bool { return released.Load() != 0 }, 10*time.Millisecond, 10*time.Second)
+	assert.NilError(t, err, "the allocation was not rolled back")
+	assert.Assert(t, unreserved.Load() != 0, "the Reserve was not undone")
+	waited := time.Duration(released.Load() - unreserved.Load())
+	assert.Assert(t, waited >= time.Second, "the rollback followed Unreserve after %v, expected at least 1s", waited)
+}
+
+func TestVolumeBindDelay(t *testing.T) {
+	task := &Task{}
+	rejected := &predicates.PluginError{Plugin: names.VolumeBinding, Message: "rejected"}
+	assert.Equal(t, task.volumeBindDelay(rejected), time.Second)
+	assert.Equal(t, task.volumeBindDelay(rejected), 2*time.Second)
+	for _, err := range []error{
+		&predicates.PluginError{Plugin: names.VolumeBinding, Message: "binding volumes: timed out"},
+		&predicates.PluginError{Plugin: names.DynamicResources, Message: "rejected"},
+		ErrorNodeNotFound,
+	} {
+		assert.Equal(t, task.volumeBindDelay(err), time.Duration(0), err.Error())
+	}
+	// an error that is not delayed does not lengthen the next delay
+	for _, want := range []time.Duration{4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second} {
+		assert.Equal(t, task.volumeBindDelay(rejected), want)
+	}
+}
+
 func TestBindFailure(t *testing.T) {
 	volume := v1.Volume{Name: "data", VolumeSource: v1.VolumeSource{PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}
 	both := &v1.Pod{Spec: v1.PodSpec{ResourceClaims: []v1.PodResourceClaim{{Name: "gpu"}}, Volumes: []v1.Volume{volume}}}

@@ -45,7 +45,7 @@ import (
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
 
-// retryBackoff controls the retry schedule for binding the pod to a node.
+// retryBackoff controls the retry schedule for binding the pod to a node, and the delays after failed volume binds.
 // Declared as a package variable so tests can shorten it.
 var retryBackoff = wait.Backoff{
 	Steps:    8, // total time is 1 + 2 + 4 + 8 + 16 + 30 + 30 + 30 = 121 seconds
@@ -78,6 +78,8 @@ type Task struct {
 	resource        *si.Resource
 	pod             *v1.Pod
 	reservation     *reservation
+	// volumeBindBackoff delays the rollbacks of failed volume binds, nil until one is delayed
+	volumeBindBackoff *wait.Backoff
 
 	lock *locking.RWMutex
 }
@@ -375,7 +377,7 @@ func (task *Task) postTaskPending() {
 // so we do a delay binding, background process, to avoid blocking main process.
 // PreBind binds the volumes and devices first, then the pod bind is retried with a backoff. If either fails
 // the allocation is rolled back to a pending ask so the core can re-schedule the task
-// on a different node. On success we move the task to the next state BOUND.
+// on a different node, after a delay if a volume write failed. On success we move the task to the next state BOUND.
 func (task *Task) postTaskAllocated() {
 	// Snapshot the fields needed for binding before launching the goroutine without re-acquiring the lock.
 	// We already hold task.lock (via task.handle()) during state transitions.
@@ -406,10 +408,17 @@ func (task *Task) postTaskAllocated() {
 				zap.String("node", nodeName))
 			// without a Reserve kept by UpdateAllocation the bind fails and the pod is scheduled again
 			if err := task.context.preBind(string(pod.UID), cycleState, nodeName); err != nil {
+				delay := task.volumeBindDelay(err)
 				// release task lock before calling rescheduleOnBindFailure to avoid deadlock
 				task.lock.Unlock()
+				// undo the Reserve before the wait, so that other pods can use its devices
+				if cycleState != nil {
+					task.context.unreserve(pod, cycleState, nodeName)
+				}
+				// the core places the pod again at once, so wait before the rollback
+				time.Sleep(delay)
 				reason, msg := bindFailure(pod, err)
-				task.rescheduleOnBindFailure(allocationKey, nodeName, cycleState, reason,
+				task.rescheduleOnBindFailure(allocationKey, nodeName, nil, reason,
 					fmt.Sprintf("Failed to bind %s for %s on node %s, it will be retried", msg, alias, nodeName))
 				return
 			}
@@ -695,6 +704,19 @@ func needsReserve(pod *v1.Pod) bool {
 	})
 }
 
+// volumeBindDelay returns how long to wait before rolling back a failed volume bind, longer after each failure.
+// Errors from waiting for the binding, which start with "binding volumes:", are not delayed.
+// This function must be called with the task lock held.
+func (task *Task) volumeBindDelay(err error) time.Duration {
+	if predicates.FailedPlugin(err) != names.VolumeBinding || strings.HasPrefix(err.Error(), "binding volumes:") {
+		return 0
+	}
+	if task.volumeBindBackoff == nil {
+		task.volumeBindBackoff = new(retryBackoff)
+	}
+	return task.volumeBindBackoff.Step()
+}
+
 // bindFailure returns the event reason and what could not be bound after err. The plugin that failed decides, or else
 // the claims of the pod.
 func bindFailure(pod *v1.Pod, err error) (string, string) {
@@ -816,6 +838,15 @@ func (task *Task) rollbackAllocation(podCopy *v1.Pod, appID, partition, allocati
 // Must be called without holding the task lock as rollbackAllocation uses context lock.
 func (task *Task) rescheduleOnBindFailure(allocationKey, nodeID string, cycleState *framework.CycleState, eventReason, eventMsg string) {
 	task.lock.Lock()
+	// a task that ended during the bind has released its allocation, only the Reserve is left to undo
+	if task.isTerminated() {
+		podCopy := task.pod.DeepCopy()
+		task.lock.Unlock()
+		if needsReserve(podCopy) && cycleState != nil {
+			task.context.unreserve(podCopy, cycleState, nodeID)
+		}
+		return
+	}
 	// Move the task back to Scheduling before releasing to the core, so the re-delivered
 	// allocation (valid only from the Scheduling state) is accepted by the state machine.
 	if task.sm.Current() != TaskStates().Scheduling {
