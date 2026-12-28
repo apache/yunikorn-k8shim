@@ -317,6 +317,70 @@ func TestRegisterNodesIgnoresEventOfOtherNode(t *testing.T) {
 	assert.Equal(t, acceptedNodes[0].Name, Host1)
 }
 
+// TestPodEventDuringNodeRegistration verifies that a delete or update handled while a node waits to be accepted is not undone.
+func TestPodEventDuringNodeRegistration(t *testing.T) {
+	foreignPod := &v1.Pod{
+		ObjectMeta: apis.ObjectMeta{Name: "foreign", Namespace: "default", UID: "foreign-uid"},
+		Spec:       v1.PodSpec{NodeName: "late-node", SchedulerName: "default-scheduler"},
+		Status:     v1.PodStatus{Phase: v1.PodRunning},
+	}
+	updatedPod := foreignPod.DeepCopy()
+	updatedPod.Labels = map[string]string{"updated": "true"}
+	ykPod := newPodHelper("yk", namespace, "yk-uid", "late-node", appID, v1.PodRunning)
+	for _, tt := range []struct {
+		name  string
+		pod   *v1.Pod
+		event func(ctx *Context) // handled while the node waits for the core
+		want  *v1.Pod            // the cached pod afterwards
+	}{
+		{"foreign pod deleted", foreignPod, func(ctx *Context) { ctx.DeletePod(foreignPod) }, nil},
+		{"yunikorn pod deleted", ykPod, func(ctx *Context) { ctx.DeletePod(ykPod) }, nil},
+		{"foreign pod updated", foreignPod, func(ctx *Context) { ctx.UpdatePod(foreignPod, updatedPod) }, updatedPod},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, apiProvider := initContextAndAPIProviderForTest()
+			dispatcher.Start()
+			defer dispatcher.UnregisterAllEventHandlers()
+			defer dispatcher.Stop()
+			registering, accept := make(chan struct{}), make(chan struct{})
+			apiProvider.MockSchedulerAPIUpdateNodeFn(func(request *si.NodeRequest) error {
+				if request.Nodes[0].Action != si.NodeInfo_CREATE_DRAIN {
+					return nil
+				}
+				close(registering)
+				go func() {
+					<-accept
+					dispatcher.Dispatch(CachedSchedulerNodeEvent{NodeID: "late-node", Event: NodeAccepted})
+				}()
+				return nil
+			})
+			var allocated atomic.Bool
+			apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+				if len(request.Allocations) > 0 {
+					allocated.Store(true)
+				}
+				return nil
+			})
+
+			// the pod references a node the cache does not have
+			ctx.AddPod(tt.pod)
+			added := make(chan struct{})
+			go func() {
+				ctx.addNode(&v1.Node{ObjectMeta: apis.ObjectMeta{Name: "late-node"}})
+				close(added)
+			}()
+			<-registering
+			tt.event(ctx)
+			close(accept)
+			<-added
+
+			assert.Check(t, ctx.schedulerCache.GetPod(string(tt.pod.UID)) == tt.want, "wrong pod in the cache")
+			assert.Check(t, allocated.Load() == (tt.want != nil), "allocated: %v", allocated.Load())
+			assert.Check(t, ctx.GetApplication(appID) == nil, "an application was added")
+		})
+	}
+}
+
 func TestUpdateNodeSchedulability(t *testing.T) {
 	ctx, apiProvider := initContextAndAPIProviderForTest()
 	dispatcher.Start()
