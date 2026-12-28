@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
@@ -42,6 +44,7 @@ import (
 	fwruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 
+	"github.com/apache/yunikorn-k8shim/pkg/common/events"
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
@@ -199,6 +202,7 @@ func (p *predicateManagerImpl) removePod(ctx context.Context, node fwk.NodeInfo,
 func (p *predicateManagerImpl) PreFilter(pod *v1.Pod, allocate bool) (map[string]*si.Empty, *framework.CycleState, error) {
 	ctx := context.Background()
 	cycleState := framework.NewCycleState()
+	cycleState.Write(pluginErrorKey, &pluginErrorState{})
 
 	var status *fwk.Status
 	var feasibleNodes map[string]*si.Empty
@@ -239,6 +243,7 @@ func (p *predicateManagerImpl) runPreFilterPlugins(ctx context.Context, cycleSta
 				zap.String("pluginName", plugin),
 				zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
 				zap.Error(err))
+			recordPluginError(pod, fmt.Sprintf("running PreFilter plugin %q: %s", plugin, status.Message()))
 			return fwk.AsStatus(fmt.Errorf("PreFilter plugin %q failed", plugin)), map[string]*si.Empty{}
 		}
 		mergedPreFilterResults = mergedPreFilterResults.Merge(nodes)
@@ -287,6 +292,7 @@ func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []f
 					zap.String("pluginName", plugin),
 					zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
 					zap.String("message", status.Message()))
+				recordFilterError(cycleState, pod, fmt.Sprintf("running %q filter plugin: %s", plugin, status.Message()))
 				status = fwk.NewStatus(fwk.Error, fmt.Sprintf("Filter plugin %q failed", plugin))
 				return status
 			}
@@ -294,6 +300,39 @@ func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []f
 		}
 	}
 	return fwk.NewStatus(fwk.Success)
+}
+
+// eventNoteLimit is the longest note the events API accepts.
+const eventNoteLimit = 1024
+
+// pluginErrorKey is the cycle state entry that keeps filter errors to one pod event.
+const pluginErrorKey fwk.StateKey = "yunikorn/pluginError"
+
+type pluginErrorState struct {
+	once sync.Once
+}
+
+// Clone shares the state, as preemption checks each node with a clone of the cycle state.
+func (s *pluginErrorState) Clone() fwk.StateData { return s }
+
+// recordFilterError records one filter error for a cycle state from PreFilter and its clones.
+func recordFilterError(cycleState *framework.CycleState, pod *v1.Pod, message string) {
+	if data, err := cycleState.Read(pluginErrorKey); err == nil {
+		if state, ok := data.(*pluginErrorState); ok {
+			state.once.Do(func() { recordPluginError(pod, message) })
+			return
+		}
+	}
+	recordPluginError(pod, message)
+}
+
+// recordPluginError puts a plugin error in the pod events, as the error returned to the core only names the plugin.
+func recordPluginError(pod *v1.Pod, message string) {
+	if len(message) > eventNoteLimit {
+		// the cut may split a character
+		message = strings.ToValidUTF8(message[:eventNoteLimit-len(" ...")], "") + " ..."
+	}
+	events.GetRecorder().Eventf(pod, nil, v1.EventTypeWarning, "FailedScheduling", "Scheduling", "%s", message)
 }
 
 // EnableOptionalKubernetesFeatureGates turns on the optional Kubernetes features that YuniKorn supports.

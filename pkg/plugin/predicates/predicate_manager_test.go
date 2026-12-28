@@ -33,6 +33,7 @@ import (
 	runtime2 "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/util/feature"
+	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/component-base/featuregate"
 	fwk "k8s.io/kube-scheduler/framework"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
@@ -52,6 +53,7 @@ import (
 	"k8s.io/kubernetes/pkg/util/taints"
 
 	"github.com/apache/yunikorn-k8shim/pkg/client"
+	"github.com/apache/yunikorn-k8shim/pkg/common/events"
 	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 	"github.com/apache/yunikorn-k8shim/pkg/plugin/support"
@@ -473,6 +475,97 @@ func TestPreemptionFilter_PreFilterExtensions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPluginErrorEvent(t *testing.T) {
+	long := strings.Repeat("x", 2000)
+	// the cut after 1020 bytes of the note falls inside the é
+	accented := strings.Repeat("x", 1019-len(`running "mock-filter" filter plugin: `)) + "é" + long
+	tests := []struct {
+		name      string
+		preFilter preFilterInjectedResult
+		filter    filterInjectedResult
+		err       string
+		event     string
+	}{
+		{name: "PreFilter error", preFilter: preFilterInjectedResult{PreFilterStatus: int(fwk.Error), PreFilterReason: "broken"},
+			err: `PreFilter plugin "mock-prefilter" failed`, event: `Warning FailedScheduling running PreFilter plugin "mock-prefilter": broken`},
+		{name: "Filter error", filter: filterInjectedResult{FilterStatus: int(fwk.Error), FilterReason: "broken"},
+			err: `Filter plugin "mock-filter" failed`, event: `Warning FailedScheduling running "mock-filter" filter plugin: broken`},
+		{name: "long message", filter: filterInjectedResult{FilterStatus: int(fwk.Error), FilterReason: long},
+			err: `Filter plugin "mock-filter" failed`, event: "Warning FailedScheduling " + (`running "mock-filter" filter plugin: ` + long)[:1020] + " ..."},
+		{name: "long message cut inside a character", filter: filterInjectedResult{FilterStatus: int(fwk.Error), FilterReason: accented},
+			err: `Filter plugin "mock-filter" failed`, event: "Warning FailedScheduling " + (`running "mock-filter" filter plugin: ` + accented)[:1019] + " ..."},
+		{name: "unschedulable", filter: filterInjectedResult{FilterStatus: int(fwk.Unschedulable), FilterReason: "full"}, err: "full"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := k8sEvents.NewFakeRecorder(10)
+			events.SetRecorder(recorder)
+			defer events.SetRecorder(events.NewMockedRecorder())
+			r := make(runtime.Registry)
+			assert.NilError(t, r.Register("mock-prefilter", func(_ context.Context, _ runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return &MockPreFilterPlugin{name: "mock-prefilter", inj: tt.preFilter}, nil
+			}))
+			assert.NilError(t, r.Register("mock-filter", func(_ context.Context, _ runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return &MockFilterPlugin{name: "mock-filter", inj: tt.filter}, nil
+			}))
+			config, err := prepareConfig([]string{"mock-prefilter", "mock-filter"})
+			assert.NilError(t, err)
+			handle, _ := getFrameworkHandle()
+			p := newPredicateManagerInternal(handle, r, config, nil, map[string]bool{"mock-prefilter": true}, nil, map[string]bool{"mock-filter": true}, nil, nil)
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", UID: "pod-uid"}}
+			nodeInfo := framework.NewNodeInfo()
+			nodeInfo.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}})
+
+			// two scheduling attempts with two Filter calls each: one event per attempt
+			for range 2 {
+				_, state, err := p.PreFilter(pod, true)
+				if err == nil {
+					assert.Error(t, p.Filter(pod, nodeInfo, state, true), tt.err)
+					err = p.Filter(pod, nodeInfo, state, true)
+				}
+				assert.Error(t, err, tt.err)
+			}
+
+			var got []string
+			for len(recorder.Events) > 0 {
+				got = append(got, <-recorder.Events)
+			}
+			var want []string
+			if tt.event != "" {
+				want = []string{tt.event, tt.event}
+			}
+			assert.DeepEqual(t, got, want)
+		})
+	}
+}
+
+// preemption checks each node with a clone of the cycle state
+func TestPluginErrorEventInPreemption(t *testing.T) {
+	recorder := k8sEvents.NewFakeRecorder(10)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+	r := make(runtime.Registry)
+	assert.NilError(t, r.Register("mock-filter", func(_ context.Context, _ runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+		return &MockFilterPlugin{name: "mock-filter", inj: filterInjectedResult{FilterStatus: int(fwk.Error), FilterReason: "broken"}}, nil
+	}))
+	config, err := prepareConfig([]string{"mock-filter"})
+	assert.NilError(t, err)
+	handle, _ := getFrameworkHandle()
+	p := newPredicateManagerInternal(handle, r, config, nil, nil, nil, map[string]bool{"mock-filter": true}, nil, nil)
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", UID: "pod-uid"}}
+	victim := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "victim", UID: "victim-uid"}}
+	_, state, err := p.PreFilter(pod, true)
+	assert.NilError(t, err)
+
+	for _, name := range []string{"node-1", "node-2"} {
+		nodeInfo := framework.NewNodeInfo(victim)
+		nodeInfo.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+		index, _ := p.PreemptionFilter(pod, nodeInfo, state, []*v1.Pod{victim}, 0)
+		assert.Equal(t, index, -1)
+	}
+	assert.Equal(t, len(recorder.Events), 1, "one event per cycle state")
 }
 
 func TestPodFitsHost(t *testing.T) {
