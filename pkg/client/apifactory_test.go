@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"gotest.tools/v3/assert"
+	"k8s.io/kubernetes/pkg/features"
 )
 
 func TestInformerTypes(t *testing.T) {
@@ -104,4 +105,14 @@ func TestMockedAPIProvider_GetBoundPods(t *testing.T) {
 	}
 	got = emptyMock.GetBoundPods(true)
 	assert.DeepEqual(t, []BoundPod{}, got)
+}
+
+func TestMockedAPIProvider_SetServerVersion(t *testing.T) {
+	provider := NewMockedAPIProvider(false)
+	apis := provider.GetAPIs()
+	assert.Assert(t, apis.IsFeatureEnabled(features.DynamicResourceAllocation), "test mode enables every feature")
+	provider.SetServerVersion("1", "33")
+	assert.Assert(t, !apis.IsFeatureEnabled(features.DynamicResourceAllocation))
+	provider.SetServerVersion("1", "34")
+	assert.Assert(t, apis.IsFeatureEnabled(features.DynamicResourceAllocation))
 }
