@@ -108,11 +108,14 @@ func TestMockedAPIProvider_GetBoundPods(t *testing.T) {
 }
 
 func TestMockedAPIProvider_SetServerVersion(t *testing.T) {
+	assert.Assert(t, NewMockedAPIProvider(false).GetAPIs().IsFeatureEnabled(features.DynamicResourceAllocation), "test mode enables every feature")
+
+	// one provider per version, so that no check can see a version read earlier
 	provider := NewMockedAPIProvider(false)
-	apis := provider.GetAPIs()
-	assert.Assert(t, apis.IsFeatureEnabled(features.DynamicResourceAllocation), "test mode enables every feature")
 	provider.SetServerVersion("1", "33")
-	assert.Assert(t, !apis.IsFeatureEnabled(features.DynamicResourceAllocation))
+	assert.Assert(t, !provider.GetAPIs().IsFeatureEnabled(features.DynamicResourceAllocation))
+
+	provider = NewMockedAPIProvider(false)
 	provider.SetServerVersion("1", "34")
-	assert.Assert(t, apis.IsFeatureEnabled(features.DynamicResourceAllocation))
+	assert.Assert(t, provider.GetAPIs().IsFeatureEnabled(features.DynamicResourceAllocation))
 }
