@@ -119,7 +119,6 @@ func TestUpdatePodLabelForAdmissionController(t *testing.T) {
 	}
 
 	// verify if appId/queue is given in the canonical labels
-	// we won't modify the value and won't add the non-canonical labels
 	pod = createTestingPodWithLabels(dummyAppId, dummyQueueName)
 	if result := updatePodLabel(pod, Default, false); result != nil {
 		assert.Equal(t, len(result), 3)
