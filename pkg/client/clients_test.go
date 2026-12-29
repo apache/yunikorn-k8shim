@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"gotest.tools/v3/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sversion "k8s.io/apimachinery/pkg/version"
 	fakediscovery "k8s.io/client-go/discovery/fake"
@@ -111,18 +112,41 @@ func getClients() *Clients {
 
 // TestServerVersionReadOnce verifies that a later failing read does not change which features are enabled.
 func TestServerVersionReadOnce(t *testing.T) {
-	kubeClient := NewKubeClientMock(false)
-	clientSet, ok := kubeClient.GetClientSet().(*fake.Clientset)
-	assert.Assert(t, ok)
-	discovery, ok := clientSet.Discovery().(*fakediscovery.FakeDiscovery)
-	assert.Assert(t, ok)
-	discovery.FakedServerVersion = &k8sversion.Info{Major: "1", Minor: "37"}
-	clients := &Clients{KubeClient: kubeClient}
+	clients, clientSet := newClientsForServer(t, "37")
 	assert.Assert(t, clients.IsFeatureEnabled(features.DynamicResourceAllocation))
 	clientSet.PrependReactor("get", "version", func(cgotesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("unavailable")
 	})
 	assert.Assert(t, clients.IsFeatureEnabled(features.DynamicResourceAllocation))
+}
+
+// TestDRAWithoutResourceV1 verifies that DRA stays off when the server does not serve resource.k8s.io/v1.
+func TestDRAWithoutResourceV1(t *testing.T) {
+	clients, clientSet := newClientsForServer(t, "34")
+	clientSet.Resources = nil
+	assert.Assert(t, !clients.IsFeatureEnabled(features.DynamicResourceAllocation))
+	// the first answer is kept
+	clientSet.Resources = []*metav1.APIResourceList{{GroupVersion: "resource.k8s.io/v1"}}
+	assert.Assert(t, !clients.IsFeatureEnabled(features.DynamicResourceAllocation))
+
+	clients, clientSet = newClientsForServer(t, "34")
+	clientSet.PrependReactor("get", "resource", func(cgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("unavailable")
+	})
+	// only not found turns DRA off
+	assert.Assert(t, clients.IsFeatureEnabled(features.DynamicResourceAllocation))
+}
+
+// newClientsForServer returns clients for a fake API server of the given minor version that serves no resources.
+func newClientsForServer(t *testing.T, minor string) (*Clients, *fake.Clientset) {
+	t.Helper()
+	kubeClient := NewKubeClientMock(false)
+	clientSet, ok := kubeClient.GetClientSet().(*fake.Clientset)
+	assert.Assert(t, ok)
+	discovery, ok := clientSet.Discovery().(*fakediscovery.FakeDiscovery)
+	assert.Assert(t, ok)
+	discovery.FakedServerVersion = &k8sversion.Info{Major: "1", Minor: minor}
+	return &Clients{KubeClient: kubeClient}, clientSet
 }
 
 func TestNewAPIFactoryWithoutServerVersion(t *testing.T) {

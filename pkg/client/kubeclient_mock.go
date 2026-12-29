@@ -25,6 +25,8 @@ import (
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -63,6 +65,9 @@ type BoundPod struct {
 }
 
 func NewKubeClientMock(err bool) *KubeClientMock {
+	clientSet := fake.NewSimpleClientset()
+	// DRA is off unless the server has this
+	clientSet.Resources = []*metav1.APIResourceList{{GroupVersion: resourcev1.SchemeGroupVersion.String()}}
 	kubeMock := &KubeClientMock{
 		deleteFn: func(_ context.Context, pod *v1.Pod) error {
 			if err {
@@ -96,7 +101,7 @@ func NewKubeClientMock(err bool) *KubeClientMock {
 				zap.String("PodName", podName))
 			return nil, nil
 		},
-		clientSet: fake.NewSimpleClientset(),
+		clientSet: clientSet,
 		pods:      make(map[string]*v1.Pod),
 		lock:      locking.RWMutex{},
 		boundPods: make([]BoundPod, 0, 1024),

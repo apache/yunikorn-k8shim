@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	resourcev1 "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
@@ -79,6 +81,9 @@ type Clients struct {
 
 	// serverVersion is set by the first successful read, so that every feature check sees the same version.
 	serverVersion atomic.Pointer[version.Version]
+
+	// resourceV1Served is set by the first check, so that every DRA check sees the same answer.
+	resourceV1Served atomic.Pointer[bool]
 }
 
 func (c *Clients) WaitForSync() {
@@ -161,6 +166,10 @@ func (c *Clients) IsFeatureEnabled(fName featuregate.Feature) bool {
 	if parsedServerVersion == nil || err != nil {
 		return false
 	}
+	// the DRA informers never sync if the server has the API turned off
+	if fName == features.DynamicResourceAllocation && !c.servesResourceV1() {
+		return false
+	}
 	for featureName, versionedSpecs := range feature.DefaultMutableFeatureGate.GetAllVersioned() {
 		if featureName == fName {
 			for _, versionedSpec := range versionedSpecs {
@@ -174,6 +183,23 @@ func (c *Clients) IsFeatureEnabled(fName featuregate.Feature) bool {
 		}
 	}
 	return false
+}
+
+// servesResourceV1 is false only if the API server says that it does not serve resource.k8s.io/v1.
+func (c *Clients) servesResourceV1() bool {
+	if served := c.resourceV1Served.Load(); served != nil {
+		return *served
+	}
+	_, err := c.KubeClient.GetClientSet().Discovery().ServerResourcesForGroupVersion(resourcev1.SchemeGroupVersion.String())
+	served := !apierrors.IsNotFound(err)
+	c.resourceV1Served.Store(&served)
+	if !served {
+		log.Log(log.ShimClient).Info("DRA stays off, the API server does not serve resource.k8s.io/v1")
+	}
+	if served && err != nil {
+		log.Log(log.ShimClient).Warn("cannot check resource.k8s.io/v1, assuming that it is served", zap.Error(err))
+	}
+	return served
 }
 
 func (c *Clients) getServerVersion() (*version.Version, error) {
