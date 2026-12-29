@@ -23,7 +23,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,6 +44,7 @@ import (
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/features"
@@ -3186,6 +3189,340 @@ func TestDRAPluginCallsDoNotBlockOtherPods(t *testing.T) {
 	}
 }
 
+func TestPreFilterRunsPostFilter(t *testing.T) {
+	ctx := newDRAContextWithClaims(t, nil, func(c *apiresourcev1.ResourceClaim) {
+		c.Status.Allocation = &apiresourcev1.AllocationResult{}
+	}, "claim-1")
+	err := utils.WaitForCondition(func() bool {
+		_, getErr := ctx.draManager.ResourceClaims().Get("default", "claim-1")
+		return getErr == nil
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "claim not synced")
+	schedulerCache := ctx.schedulerCache
+	schedulerCache.UpdateNode(nodeForTest(fakeNodeName, "10G", "10"))
+	schedulerCache.UpdateNode(nodeForTest("full-node", "10G", "10"))
+	pod := addClaimPod(ctx, "dra-uid")
+	plain := &v1.Pod{ObjectMeta: apis.ObjectMeta{Name: "plain-pod", UID: "plain-uid"}}
+	schedulerCache.UpdatePod(plain)
+	pm := NewMockPredicateManager(false, false, false, false, false)
+	ctx.predManager = pm
+	ctx.postFilterDelay = 0
+	states, release := make(chan *framework.CycleState, 10), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	pm.postFilterFn = func(p *v1.Pod, cycleState *framework.CycleState) bool {
+		if p.UID != pod.UID {
+			t.Errorf("PostFilter called for %s", p.Name)
+		}
+		states <- cycleState
+		<-release
+		return false
+	}
+	noCall := func(msg string) {
+		t.Helper()
+		select {
+		case <-states:
+			t.Fatal(msg)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	var filteredNodes []string
+	var filtered *framework.CycleState
+	pm.filterFn = func(node *framework.NodeInfo, cycleState *framework.CycleState) {
+		filteredNodes, filtered = append(filteredNodes, node.Node().Name), cycleState
+	}
+	preFilter := func(allocate bool) bool { return ctx.PreFilter(string(pod.UID), allocate).Success }
+	filter := func(uid types.UID, allocate, pass bool) {
+		t.Helper()
+		pm.failFilter = !pass
+		filterErr := ctx.IsPodFitNode(string(uid), fakeNodeName, allocate)
+		assert.Equal(t, filterErr == nil, pass, "Filter: %v", filterErr)
+	}
+
+	// none of these lets PreFilter run PostFilter
+	skipped := []struct {
+		name     string
+		setup    func()
+		refilter bool // PreFilter runs Filter again
+	}{
+		{"no node has failed Filter", func() {}, false},
+		{"no claim is in the way", func() {
+			pm.filterMessage = "Insufficient cpu"
+			filter(pod.UID, true, false)
+		}, false},
+		{"a node passed the last attempt", func() {
+			pm.filterMessage = "resourceclaim not available on the node"
+			filter(pod.UID, true, false)
+			filter(pod.UID, true, true)
+		}, false},
+		{"a reservation check is not an attempt", func() { filter(pod.UID, false, false) }, false},
+		{"a node fails to run Filter", func() {
+			filter(pod.UID, true, false)
+			pm.filterErrors = map[string]error{"full-node": &predicates.FilterError{Message: "timed out"}}
+		}, true},
+		{"no node rejects the claim any more", func() {
+			filter(pod.UID, true, false)
+			pm.filterMessage = "Insufficient cpu"
+		}, true},
+		{"a pod without claims has nothing to deallocate", func() {
+			pm.filterMessage = "resourceclaim not available on the node"
+			ctx.PreFilter(string(plain.UID), true)
+			filter(plain.UID, true, false)
+			ctx.PreFilter(string(plain.UID), true)
+		}, false},
+	}
+	for _, tt := range skipped {
+		pm.filterErrors = nil
+		tt.setup()
+		filteredNodes = nil
+		assert.Assert(t, preFilter(true), tt.name)
+		noCall(tt.name)
+		assert.Equal(t, len(filteredNodes) > 0, tt.refilter, tt.name)
+	}
+
+	ctx.postFilterDelay = time.Hour
+	filter(pod.UID, true, false)
+	failedAttempt := filtered
+	assert.Assert(t, preFilter(true))
+	noCall("PostFilter waits for the delay")
+
+	ctx.postFilterDelay = 0
+	assert.Assert(t, preFilter(false))
+	noCall("a reservation check runs no PostFilter")
+	filteredNodes = nil
+	resp := ctx.PreFilter(string(pod.UID), true)
+	select {
+	case cycleState := <-states:
+		// every node is filtered again, with the state that PostFilter gets
+		assert.Assert(t, cycleState == filtered && cycleState != failedAttempt, "PostFilter got a stale state")
+		slices.Sort(filteredNodes)
+		assert.DeepEqual(t, filteredNodes, []string{fakeNodeName, "full-node"})
+	case <-time.After(time.Second):
+		t.Fatal("PostFilter was not called")
+	}
+	assert.Equal(t, resp.ErrorMessage, ErrorClaimsUpdating.Error())
+	assert.Assert(t, !preFilter(true) && !preFilter(false), "PreFilter should fail while PostFilter runs")
+	noCall("one PostFilter at a time for a pod")
+
+	unblock()
+	err = utils.WaitForCondition(func() bool { return preFilter(true) }, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "PreFilter should pass again after PostFilter")
+	noCall("PostFilter waits for another failed attempt")
+	kube, ok := ctx.apiProvider.GetAPIs().KubeClient.GetClientSet().(*fake.Clientset)
+	assert.Assert(t, ok)
+	for _, action := range kube.Actions() {
+		assert.Assert(t, !action.Matches("get", "resourceclaims"), "PostFilter changed nothing")
+	}
+}
+
+func TestPreFilterDeallocatesClaimOfAnotherNode(t *testing.T) {
+	consumer := func(uid types.UID) []apiresourcev1.ResourceClaimConsumerReference {
+		return []apiresourcev1.ResourceClaimConsumerReference{{Resource: "pods", Name: "consumer", UID: uid}}
+	}
+	usable := func(cache *external.SchedulerCache, node *v1.Node) {
+		node.Labels["claim-node"] = Host1
+		cache.UpdateNode(node)
+	}
+	tainted := func(cache *external.SchedulerCache, node *v1.Node) {
+		node.Spec.Taints = []v1.Taint{{Key: "maintenance", Effect: v1.TaintEffectNoSchedule}}
+		cache.UpdateNode(node)
+	}
+	removed := func(cache *external.SchedulerCache, node *v1.Node) { cache.RemoveNode(node) }
+	tests := []struct {
+		name        string
+		reservedFor []apiresourcev1.ResourceClaimConsumerReference
+		nodes       []string                                 // checked in this order, the claim is on Host1
+		unchecked   []string                                 // nodes that the core did not check
+		change      func(*external.SchedulerCache, *v1.Node) // to Host2, before PostFilter is due
+		deallocated bool
+	}{
+		{name: "not reserved", nodes: []string{Host2}, deallocated: true},
+		{name: "reserved for the pod", reservedFor: consumer(uid1), nodes: []string{Host2}, deallocated: true},
+		{name: "reserved for another pod", reservedFor: consumer(uid2), nodes: []string{Host2}},
+		{name: "the node of the claim passes", nodes: []string{Host2, Host1}},
+		{name: "an unchecked node passes", nodes: []string{Host2}, unchecked: []string{Host1}},
+		{name: "the claim is usable again", nodes: []string{Host2}, change: usable},
+		{name: "the node fails for another reason", nodes: []string{Host2}, change: tainted},
+		{name: "the node is gone", nodes: []string{Host2}, change: removed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var claim *apiresourcev1.ResourceClaim
+			context := newDRAContextWithClaims(t, nil, func(c *apiresourcev1.ResourceClaim) {
+				c.ResourceVersion = "1"
+				c.Status.Allocation = allocatedOn(Host1)
+				c.Status.ReservedFor = tt.reservedFor
+				claim = c.DeepCopy()
+			}, "claim-1")
+			context.postFilterDelay = time.Hour
+			kube := context.apiProvider.GetAPIs().KubeClient.GetClientSet()
+			_, err := kube.ResourceV1().ResourceClaims("default").Create(t.Context(), claim, apis.CreateOptions{})
+			assert.NilError(t, err)
+			// hold back the deallocation while the test checks PreFilter
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			fakeKube, ok := kube.(*fake.Clientset)
+			assert.Assert(t, ok)
+			fakeKube.PrependReactor("update", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+				<-release
+				return false, nil, nil
+			})
+			for _, name := range slices.Concat(tt.nodes, tt.unchecked) {
+				context.schedulerCache.UpdateNode(claimNode(name))
+			}
+			addClaimPod(context, uid1)
+
+			passes := func() bool { return context.PreFilter(uid1, true).Success }
+			err = utils.WaitForCondition(func() bool {
+				return context.resourceSliceTracker.HasSynced() && passes()
+			}, 10*time.Millisecond, time.Second)
+			assert.NilError(t, err, "slices not synced or PreFilter failed")
+			for _, name := range tt.nodes {
+				if err = context.IsPodFitNode(uid1, name, true); name == Host1 {
+					assert.NilError(t, err)
+				} else {
+					assert.ErrorContains(t, err, "not available on the node")
+				}
+			}
+			// the core can run PreFilter more often than Filter
+			assert.Assert(t, passes())
+			if tt.change != nil {
+				tt.change(context.schedulerCache, claimNode(Host2))
+			}
+			context.postFilterDelay = 0
+			resp := context.PreFilter(uid1, true)
+			if tt.deallocated {
+				assert.Equal(t, resp.ErrorMessage, ErrorClaimsUpdating.Error())
+				assert.Assert(t, !passes(), "PreFilter should fail while the claim is being written")
+			} else {
+				assert.Assert(t, resp.Success, "no claim to deallocate: %s", resp.ErrorMessage)
+			}
+			unblock()
+			err = utils.WaitForCondition(passes, 10*time.Millisecond, time.Second)
+			assert.NilError(t, err, "PreFilter should pass again")
+
+			claim, err = kube.ResourceV1().ResourceClaims("default").Get(t.Context(), "claim-1", apis.GetOptions{})
+			assert.NilError(t, err)
+			assert.Equal(t, claim.Status.Allocation == nil, tt.deallocated)
+			// the informer of this test does not see the write
+			cached, err := context.draManager.ResourceClaims().Get("default", "claim-1")
+			assert.NilError(t, err)
+			assert.Equal(t, cached.Status.Allocation == nil, tt.deallocated, "the claim cache should have the write")
+		})
+	}
+}
+
+func TestPreFilterDeallocatesOneOfSeveralClaims(t *testing.T) {
+	var claims []*apiresourcev1.ResourceClaim
+	context := newDRAContextWithClaims(t, nil, func(c *apiresourcev1.ResourceClaim) {
+		c.ResourceVersion = "1"
+		c.Status.Allocation = allocatedOn(Host1)
+		if c.Name == "claim-2" {
+			c.Status.Allocation = allocatedOn(Host2)
+			c.Status.ReservedFor = []apiresourcev1.ResourceClaimConsumerReference{{Resource: "pods", Name: "consumer", UID: uid2}}
+		}
+		claims = append(claims, c.DeepCopy())
+	}, "claim-1", "claim-2")
+	context.postFilterDelay = time.Hour
+	kube := context.apiProvider.GetAPIs().KubeClient.GetClientSet()
+	for _, claim := range claims {
+		_, err := kube.ResourceV1().ResourceClaims("default").Create(t.Context(), claim, apis.CreateOptions{})
+		assert.NilError(t, err)
+	}
+	context.schedulerCache.UpdateNode(claimNode(Host1))
+	context.schedulerCache.UpdateNode(claimNode(Host2))
+	pod := newDRATestPod("dra-pod", uid1)
+	pod.Namespace = "default"
+	pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "one", ResourceClaimName: new("claim-1")}, {Name: "two", ResourceClaimName: new("claim-2")}}
+	context.schedulerCache.UpdatePod(pod)
+
+	passes := func() bool { return context.PreFilter(uid1, true).Success }
+	err := utils.WaitForCondition(func() bool {
+		return context.resourceSliceTracker.HasSynced() && passes()
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "slices not synced or PreFilter failed")
+	// each node rejects the claim of the other one
+	for _, name := range []string{Host2, Host1} {
+		assert.ErrorContains(t, context.IsPodFitNode(uid1, name, true), "not available on the node")
+	}
+	context.postFilterDelay = 0
+	assert.Equal(t, context.PreFilter(uid1, true).ErrorMessage, ErrorClaimsUpdating.Error())
+	err = utils.WaitForCondition(passes, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "PreFilter should pass again")
+
+	// claim-2 is reserved for another pod, so only claim-1 can be deallocated
+	for name, allocated := range map[string]bool{"claim-1": false, "claim-2": true} {
+		claim, err := kube.ResourceV1().ResourceClaims("default").Get(t.Context(), name, apis.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, claim.Status.Allocation != nil, allocated, name)
+	}
+}
+
+func TestRollbackReadsClaimsAgain(t *testing.T) {
+	rollbacks := map[string]func(task *Task){
+		"bind failure": func(task *Task) {
+			task.rescheduleOnBindFailure(uid1, Host1, framework.NewCycleState(), "PodBindFailure", "bind failed")
+		},
+		"reserve failure": func(task *Task) {
+			task.rollbackOnReserveFailure(uid1, Host1, framework.NewCycleState())
+		},
+	}
+	for name, rollback := range rollbacks {
+		t.Run(name, func(t *testing.T) {
+			var claim *apiresourcev1.ResourceClaim
+			context := newDRAContextWithClaims(t, nil, func(c *apiresourcev1.ResourceClaim) {
+				c.ResourceVersion = "1"
+				c.Status.Allocation = &apiresourcev1.AllocationResult{}
+				claim = c.DeepCopy()
+				c.Status.ReservedFor = []apiresourcev1.ResourceClaimConsumerReference{{Resource: "pods", Name: "dra-pod", UID: uid1}}
+			}, "claim-1")
+			// the API server has the claim as Unreserve left it, the informer does not see it
+			kube := context.apiProvider.GetAPIs().KubeClient.GetClientSet()
+			claim.ResourceVersion = "2"
+			_, err := kube.ResourceV1().ResourceClaims("default").Create(t.Context(), claim, apis.CreateOptions{})
+			assert.NilError(t, err)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			fakeKube, ok := kube.(*fake.Clientset)
+			assert.Assert(t, ok)
+			var fails atomic.Int32
+			fails.Store(6) // the API server stays unreachable for a while
+			fakeKube.PrependReactor("get", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+				<-release
+				if fails.Add(-1) >= 0 {
+					return true, nil, errors.New("connection refused")
+				}
+				return false, nil, nil
+			})
+			context.schedulerCache.UpdateNode(nodeForTest(Host1, "10G", "10"))
+			pod := addClaimPod(context, uid1)
+			reservedFor := func() int {
+				cached, getErr := context.draManager.ResourceClaims().Get("default", "claim-1")
+				if getErr != nil {
+					return -1
+				}
+				return len(cached.Status.ReservedFor)
+			}
+			passes := func() bool { return context.PreFilter(uid1, true).Success }
+			err = utils.WaitForCondition(func() bool {
+				return context.resourceSliceTracker.HasSynced() && reservedFor() == 1 && passes()
+			}, 10*time.Millisecond, time.Second)
+			assert.NilError(t, err, "informers not synced")
+
+			task := newRollbackTask(context, uid1, Host1)
+			task.pod = pod
+			rollback(task)
+			assert.Equal(t, context.PreFilter(uid1, true).ErrorMessage, ErrorClaimsUpdating.Error())
+			unblock()
+			err = utils.WaitForCondition(passes, 10*time.Millisecond, 5*time.Second)
+			assert.NilError(t, err, "PreFilter should pass again")
+			assert.Equal(t, reservedFor(), 0)
+		})
+	}
+}
+
 func waitForNodeAcceptedEvent(recorder *k8sEvents.FakeRecorder) error {
 	// fetch the "node accepted" event
 	err := utils.WaitForCondition(func() bool {
@@ -3457,8 +3794,80 @@ func TestNewContextDisablesDRADeviceBindingConditions(t *testing.T) {
 	}
 }
 
+func TestReadClaimStopsForMissingClaimOrPod(t *testing.T) {
+	context := newDRAContextForTest(t, nil, "claim-1")
+	pod := addClaimPod(context, uid1)
+	t.Cleanup(func() { context.schedulerCache.RemovePod(pod) }) // stops the reads if the test fails
+	read := make(chan *apiresourcev1.ResourceClaim, 1)
+	readClaim := func(name string) { go func() { read <- context.readClaim(pod, name) }() }
+	stops := func(msg string) {
+		t.Helper()
+		select {
+		case claim := <-read:
+			assert.Assert(t, claim == nil, msg)
+		case <-time.After(5 * time.Second):
+			t.Fatal(msg)
+		}
+	}
+	readClaim("no-such-claim")
+	stops("readClaim should stop for a missing claim")
+
+	kube, ok := context.apiProvider.GetAPIs().KubeClient.GetClientSet().(*fake.Clientset)
+	assert.Assert(t, ok)
+	kube.PrependReactor("get", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("connection refused")
+	})
+	readClaim("claim-1")
+	select {
+	case <-read:
+		t.Fatal("readClaim should keep trying while the pod is there")
+	case <-time.After(100 * time.Millisecond):
+	}
+	context.schedulerCache.RemovePod(pod)
+	stops("readClaim should stop once the pod is gone")
+
+	context.schedulerCache.UpdatePod(pod)
+	readClaim("claim-1")
+	context.Stop()
+	stops("readClaim should stop with the context")
+}
+
+// allocatedOn returns an allocation that only the claimNode of that name can use.
+func allocatedOn(node string) *apiresourcev1.AllocationResult {
+	return &apiresourcev1.AllocationResult{
+		Devices: apiresourcev1.DeviceAllocationResult{Results: []apiresourcev1.DeviceRequestAllocationResult{
+			{Request: "gpu", Driver: "gpu.example.com", Pool: node, Device: "gpu-0"},
+		}},
+		NodeSelector: &v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{MatchExpressions: []v1.NodeSelectorRequirement{
+			{Key: "claim-node", Operator: v1.NodeSelectorOpIn, Values: []string{node}},
+		}}}},
+	}
+}
+
+// claimNode returns a node with the claim-node label of its name.
+func claimNode(name string) *v1.Node {
+	node := nodeForTest(name, "10G", "10")
+	node.Labels = map[string]string{"claim-node": name}
+	node.Status.Allocatable[v1.ResourcePods] = resource.MustParse("10")
+	return node
+}
+
+// addClaimPod adds a pod with claim-1 to the cache.
+func addClaimPod(context *Context, uid string) *v1.Pod {
+	pod := newDRATestPod("dra-pod", uid)
+	pod.Namespace = "default"
+	pod.Spec.ResourceClaims[0].ResourceClaimName = new("claim-1")
+	context.schedulerCache.UpdatePod(pod)
+	return pod
+}
+
 // newDRAContextForTest returns a context whose DRA plugin sees one device on Host1 and the claims, one named "claim" if none are given.
 func newDRAContextForTest(t *testing.T, bindingConditions []string, claims ...string) *Context {
+	return newDRAContextWithClaims(t, bindingConditions, func(*apiresourcev1.ResourceClaim) {}, claims...)
+}
+
+// newDRAContextWithClaims calls edit on each claim before the informers see it.
+func newDRAContextWithClaims(t *testing.T, bindingConditions []string, edit func(*apiresourcev1.ResourceClaim), claims ...string) *Context {
 	device := apiresourcev1.Device{Name: "gpu-0", BindingConditions: bindingConditions}
 	if len(bindingConditions) > 0 {
 		device.BindingFailureConditions = []string{"failed"}
@@ -3484,7 +3893,7 @@ func newDRAContextForTest(t *testing.T, bindingConditions []string, claims ...st
 		},
 	}
 	for _, name := range claims {
-		objects = append(objects, &apiresourcev1.ResourceClaim{
+		claim := &apiresourcev1.ResourceClaim{
 			ObjectMeta: apis.ObjectMeta{Name: name, Namespace: "default", UID: types.UID("uid-" + name)},
 			Spec: apiresourcev1.ResourceClaimSpec{Devices: apiresourcev1.DeviceClaim{Requests: []apiresourcev1.DeviceRequest{{
 				Name: "gpu",
@@ -3494,7 +3903,9 @@ func newDRAContextForTest(t *testing.T, bindingConditions []string, claims ...st
 					Count:           1,
 				},
 			}}}},
-		})
+		}
+		edit(claim)
+		objects = append(objects, claim)
 	}
 	informerFactory := informers.NewSharedInformerFactory(fake.NewClientset(objects...), 0)
 	apiProvider := client.NewMockedAPIProvider(false)

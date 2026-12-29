@@ -150,6 +150,21 @@ func (d MockReserveStateData) Clone() fwk.StateData {
 	return d
 }
 
+// MockPostFilterPlugin implements PostFilter interface
+type MockPostFilterPlugin struct {
+	code    fwk.Code
+	reasons []string
+}
+
+func (pl MockPostFilterPlugin) Name() string {
+	return "mock-postfilter-plugin"
+}
+
+func (pl MockPostFilterPlugin) PostFilter(_ context.Context, state fwk.CycleState, pod *v1.Pod, _ fwk.NodeToStatusReader) (*fwk.PostFilterResult, *fwk.Status) {
+	state.Write("mock-postfilter", &MockReserveStateData{counter: 1, nodeName: pod.Name})
+	return nil, fwk.NewStatus(pl.code, pl.reasons...)
+}
+
 // MockReservePlugin implements Reserve interface
 type MockReservePlugin struct {
 	name string
@@ -2829,6 +2844,8 @@ func TestFilter(t *testing.T) {
 				nodeInfo := framework.NewNodeInfo()
 				nodeInfo.SetNode(node)
 				pluginErr := p.Filter(tc.pod, nodeInfo, cycleState, allocate)
+				_, failedToRun := errors.AsType[*FilterError](pluginErr)
+				assert.Equal(t, failedToRun, tc.name == "error", "only a Filter that failed to run is a FilterError")
 				if tc.errorExpected != nil {
 					assert.Assert(t, pluginErr != nil, "error should not be nil")
 				} else {
@@ -2996,6 +3013,41 @@ func TestReservePluginReserve(t *testing.T) {
 			} else {
 				assert.NilError(t, pluginErr, "error should be nil")
 			}
+		})
+	}
+}
+
+func TestPostFilterPlugin(t *testing.T) {
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test"}}
+	// DynamicResources gives a reason only when it deallocates or deletes a claim, or fails to
+	tests := []struct {
+		name    string
+		pl      MockPostFilterPlugin
+		changed bool
+	}{
+		{name: "nothing to do", pl: MockPostFilterPlugin{code: fwk.Unschedulable}},
+		{name: "deallocated", pl: MockPostFilterPlugin{code: fwk.Unschedulable, reasons: []string{"deallocation of ResourceClaim completed"}}, changed: true},
+		{name: "failed", pl: MockPostFilterPlugin{code: fwk.Error, reasons: []string{"update refused"}}, changed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pl := tt.pl
+			r := make(runtime.Registry)
+			assert.NilError(t, r.Register(pl.Name(), func(context.Context, runtime2.Object, fwk.Handle) (fwk.Plugin, error) {
+				return pl, nil
+			}))
+			handle, _ := getFrameworkHandle()
+			config, err := prepareConfig([]string{pl.Name()})
+			assert.NilError(t, err)
+			// the PostFilter plugins are those of the Reserve map
+			p := newPredicateManagerInternal(handle, r, config, nil, nil, nil, nil, enabledPlugins(pl.Name()), nil)
+			cycleState := framework.NewCycleState()
+			assert.Equal(t, p.PostFilter(pod, cycleState), tt.changed)
+			read, err := cycleState.Read("mock-postfilter")
+			assert.NilError(t, err, "PostFilter of the plugin was not called")
+			s, ok := read.(*MockReserveStateData)
+			assert.Assert(t, ok)
+			assert.Equal(t, s.nodeName, pod.Name, "PostFilter should get the pod")
 		})
 	}
 }
