@@ -79,10 +79,8 @@ type Clients struct {
 	VolumeBinder volumebinding.SchedulerVolumeBinder
 	testMode     bool
 
-	// serverVersion is set by the first successful read, so that every feature check sees the same version.
-	serverVersion atomic.Pointer[version.Version]
-
-	// resourceV1Served is set by the first check, so that every DRA check sees the same answer.
+	// read once, so that all feature checks agree
+	serverVersion    atomic.Pointer[version.Version]
 	resourceV1Served atomic.Pointer[bool]
 }
 

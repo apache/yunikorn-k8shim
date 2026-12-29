@@ -135,9 +135,13 @@ func TestDRAWithoutResourceV1(t *testing.T) {
 	})
 	// only not found turns DRA off
 	assert.Assert(t, clients.IsFeatureEnabled(features.DynamicResourceAllocation))
+	// and that answer is kept
+	clientSet.ReactionChain = clientSet.ReactionChain[1:]
+	clientSet.Resources = nil
+	assert.Assert(t, clients.IsFeatureEnabled(features.DynamicResourceAllocation))
 }
 
-// newClientsForServer returns clients for a fake API server of the given minor version that serves no resources.
+// newClientsForServer returns clients for a fake API server of the given minor version.
 func newClientsForServer(t *testing.T, minor string) (*Clients, *fake.Clientset) {
 	t.Helper()
 	kubeClient := NewKubeClientMock(false)
