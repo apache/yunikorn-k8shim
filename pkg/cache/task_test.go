@@ -1203,7 +1203,7 @@ func TestPostTaskAllocated_BindExhaustedReschedules(t *testing.T) {
 	assert.NilError(t, err, "failed to handle AllocateTask event")
 
 	err = utils.WaitForCondition(func() bool {
-		return task.GetTaskState() == TaskStates().Scheduling
+		return task.GetTaskState() == TaskStates().Scheduling && rollbackSent.Load()
 	}, 10*time.Millisecond, 3*time.Second)
 	assert.NilError(t, err, "task should be moved back to Scheduling after bind exhaustion")
 	assert.Equal(t, "", task.GetAllocationKey(), "allocationKey should be cleared after rollback")
@@ -1491,7 +1491,7 @@ func TestPostTaskAllocated_VolumeBindExhaustedReschedules(t *testing.T) {
 	assert.NilError(t, err, "failed to handle AllocateTask event")
 
 	err = utils.WaitForCondition(func() bool {
-		return task.GetTaskState() == TaskStates().Scheduling
+		return task.GetTaskState() == TaskStates().Scheduling && rollbackSent.Load()
 	}, 10*time.Millisecond, 3*time.Second)
 	assert.NilError(t, err, "task should be moved back to Scheduling after volume bind exhaustion")
 	assert.Equal(t, "", task.GetAllocationKey(), "allocationKey should be cleared after rollback")
@@ -1637,7 +1637,7 @@ func TestPostTaskAllocated_VolumeBindNoRetryOnBindingVolumesError(t *testing.T) 
 	assert.NilError(t, err, "failed to handle AllocateTask event")
 
 	err = utils.WaitForCondition(func() bool {
-		return task.GetTaskState() == TaskStates().Scheduling
+		return task.GetTaskState() == TaskStates().Scheduling && rollbackSent.Load()
 	}, 10*time.Millisecond, 3*time.Second)
 	assert.NilError(t, err, "task should be moved back to Scheduling without retrying for binding volumes error")
 	assert.Equal(t, int32(1), binder.GetBindCount(), "bindPodVolumes should only be called once when error starts with 'binding volumes:'")
