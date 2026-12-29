@@ -50,8 +50,6 @@ const (
 	// filtering configuration
 	AMFilteringProcessNamespaces    = FilteringPrefix + "processNamespaces"
 	AMFilteringBypassNamespaces     = FilteringPrefix + "bypassNamespaces"
-	AMFilteringLabelNamespaces      = FilteringPrefix + "labelNamespaces"
-	AMFilteringNoLabelNamespaces    = FilteringPrefix + "noLabelNamespaces"
 	AMFilteringGenerateUniqueAppIds = FilteringPrefix + "generateUniqueAppId"
 
 	// access control configuration
@@ -70,8 +68,6 @@ const (
 	// filtering defaults
 	DefaultFilteringProcessNamespaces    = ""
 	DefaultFilteringBypassNamespaces     = "^kube-system$"
-	DefaultFilteringLabelNamespaces      = ""
-	DefaultFilteringNoLabelNamespaces    = ""
 	DefaultFilteringGenerateUniqueAppIds = false
 
 	// access control defaults
@@ -93,8 +89,6 @@ type AdmissionControllerConf struct {
 	schedulerServiceAddress string
 	processNamespaces       []*regexp.Regexp
 	bypassNamespaces        []*regexp.Regexp
-	labelNamespaces         []*regexp.Regexp
-	noLabelNamespaces       []*regexp.Regexp
 	generateUniqueAppIds    bool
 	bypassAuth              bool
 	trustControllers        bool
@@ -170,18 +164,6 @@ func (acc *AdmissionControllerConf) GetBypassNamespaces() []*regexp.Regexp {
 	acc.lock.RLock()
 	defer acc.lock.RUnlock()
 	return acc.bypassNamespaces
-}
-
-func (acc *AdmissionControllerConf) GetLabelNamespaces() []*regexp.Regexp {
-	acc.lock.RLock()
-	defer acc.lock.RUnlock()
-	return acc.labelNamespaces
-}
-
-func (acc *AdmissionControllerConf) GetNoLabelNamespaces() []*regexp.Regexp {
-	acc.lock.RLock()
-	defer acc.lock.RUnlock()
-	return acc.noLabelNamespaces
 }
 
 func (acc *AdmissionControllerConf) GetGenerateUniqueAppIds() bool {
@@ -312,8 +294,6 @@ func (acc *AdmissionControllerConf) updateConfigMaps(configMaps []*v1.ConfigMap,
 	// filtering
 	acc.processNamespaces = parseConfigRegexps(configs, AMFilteringProcessNamespaces, DefaultFilteringProcessNamespaces)
 	acc.bypassNamespaces = parseConfigRegexps(configs, AMFilteringBypassNamespaces, DefaultFilteringBypassNamespaces)
-	acc.labelNamespaces = parseConfigRegexps(configs, AMFilteringLabelNamespaces, DefaultFilteringLabelNamespaces)
-	acc.noLabelNamespaces = parseConfigRegexps(configs, AMFilteringNoLabelNamespaces, DefaultFilteringNoLabelNamespaces)
 	acc.generateUniqueAppIds = parseConfigBool(configs, AMFilteringGenerateUniqueAppIds, DefaultFilteringGenerateUniqueAppIds)
 
 	// access control
@@ -344,8 +324,6 @@ func (acc *AdmissionControllerConf) dumpConfigurationInternal() {
 		zap.String("schedulerServiceAddress", acc.schedulerServiceAddress),
 		zap.Strings("processNamespaces", regexpsString(acc.processNamespaces)),
 		zap.Strings("bypassNamespaces", regexpsString(acc.bypassNamespaces)),
-		zap.Strings("labelNamespaces", regexpsString(acc.labelNamespaces)),
-		zap.Strings("noLabelNamespaces", regexpsString(acc.noLabelNamespaces)),
 		zap.Bool("bypassAuth", acc.bypassAuth),
 		zap.Bool("trustControllers", acc.trustControllers),
 		zap.Strings("systemUsers", regexpsString(acc.systemUsers)),
