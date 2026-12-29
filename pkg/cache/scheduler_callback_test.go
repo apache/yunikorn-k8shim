@@ -43,6 +43,7 @@ import (
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
 	"github.com/apache/yunikorn-k8shim/pkg/dispatcher"
 	"github.com/apache/yunikorn-k8shim/pkg/plugin/predicates"
+	siCommon "github.com/apache/yunikorn-scheduler-interface/lib/go/common"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
 
@@ -328,6 +329,73 @@ func TestRestoreBoundPodBeforeInformerUpdate(t *testing.T) {
 			context.UpdatePod(running, running.DeepCopy())
 		})
 	}
+}
+
+func TestBindDuringNodeRegistration(t *testing.T) {
+	callback, context := initCallbackTest(t, false, false)
+	defer dispatcher.UnregisterAllEventHandlers()
+	defer dispatcher.Stop()
+
+	provider, restored := captureRestoration(t, context)
+	task := context.getTask(appID, taskUID1)
+	pod := task.GetTaskPod()
+	node := context.schedulerCache.GetNode(fakeNodeName).Node()
+
+	// Hold the bind response until the replacement node is waiting for acceptance.
+	binding, registering := make(chan struct{}), make(chan struct{})
+	wait := func(signal <-chan struct{}, step string) error {
+		select {
+		case <-signal:
+			return nil
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for %s", step)
+		}
+	}
+	provider.MockBindFn(func(*v1.Pod, string) error {
+		close(binding)
+		assert.Check(t, wait(registering, "node registration"))
+		return nil
+	})
+	provider.MockSchedulerAPIUpdateNodeFn(func(request *si.NodeRequest) error {
+		switch request.Nodes[0].Action {
+		case si.NodeInfo_CREATE_DRAIN:
+			close(registering)
+		case si.NodeInfo_DRAIN_TO_SCHEDULABLE:
+			assert.Check(t, restored() != nil, "node enabled before restoring the allocation")
+		}
+		return nil
+	})
+	alloc := &si.Allocation{ApplicationID: appID, AllocationKey: taskUID1, NodeID: fakeNodeName}
+	assert.NilError(t, callback.UpdateAllocation(&si.AllocationResponse{New: []*si.Allocation{alloc}}))
+	assert.NilError(t, wait(binding, "bind"))
+	context.deleteNode(node)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		context.addNode(node)
+	}()
+
+	err := utils.WaitForCondition(func() bool {
+		return task.GetTaskState() == TaskStates().Bound
+	}, 10*time.Millisecond, 5*time.Second)
+	// Always release registration, even if binding timed out holding the task lock.
+	if assert.Check(t, err, "task did not reach Bound") {
+		update := pod.DeepCopy()
+		update.Spec.NodeName = fakeNodeName
+		update.Spec.Containers = []v1.Container{{Resources: v1.ResourceRequirements{
+			Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("375m")},
+		}}}
+		context.UpdatePod(pod, update)
+	}
+	before := restored()
+	dispatcher.Dispatch(CachedSchedulerNodeEvent{NodeID: fakeNodeName, Event: NodeAccepted})
+	assert.NilError(t, wait(done, "node acceptance"))
+	assert.Assert(t, before == nil, "allocation sent before registration")
+	got := restored()
+	assert.Assert(t, got != nil, "allocation was not restored")
+	assert.Equal(t, got.AllocationKey, taskUID1)
+	assert.Equal(t, got.NodeID, fakeNodeName)
+	assert.Equal(t, got.GetResourcePerAlloc().GetResources()[siCommon.CPU].GetValue(), int64(375))
 }
 
 func TestUpdateAllocation_NewTask_ReservesDRADevice(t *testing.T) {
