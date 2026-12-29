@@ -385,8 +385,8 @@ func (ctx *Context) updateYuniKornPod(appID string, oldPod, pod *v1.Pod) {
 	taskID := string(pod.UID)
 	app := ctx.getApplication(appID)
 	if app != nil {
-		if task := app.GetTask(taskID); task != nil {
-			task.SetTaskPod(pod)
+		if task := app.GetTask(taskID); task != nil && !task.setTaskPod(pod) {
+			return
 		}
 	}
 
@@ -1066,6 +1066,11 @@ func (ctx *Context) AssumePod(name, node string) error {
 	ctx.lock.Lock()
 	defer ctx.lock.Unlock()
 	if pod := ctx.schedulerCache.GetPod(name); pod != nil {
+		// A recovered pod is already bound. Assuming it again would turn a
+		// real assignment into a provisional one on the next node removal.
+		if pod.Spec.NodeName == node && !ctx.schedulerCache.IsAssumedPod(name) {
+			return nil
+		}
 		// when add assumed pod, we make a copy of the pod to avoid
 		// modifying its original reference. otherwise, it may have
 		// race when some other go-routines accessing it in parallel.

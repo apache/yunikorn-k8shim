@@ -367,6 +367,15 @@ func (cache *SchedulerCache) UpdatePod(newPod *v1.Pod) bool {
 	defer cache.lock.Unlock()
 	cache.dumpState("UpdatePod.Pre")
 	defer cache.dumpState("UpdatePod.Post")
+	// Bind may finish after the task accepted an older, unassigned update.
+	// Preserve the cached assignment for the same UID. Explicit rollbacks
+	// use updatePod directly and must still clear it.
+	if !utils.IsAssignedPod(newPod) {
+		if current := cache.podsMap[string(newPod.UID)]; current != nil && utils.IsAssignedPod(current) {
+			newPod = newPod.DeepCopy()
+			newPod.Spec.NodeName = current.Spec.NodeName
+		}
+	}
 	return cache.updatePod(newPod)
 }
 
@@ -394,14 +403,6 @@ func (cache *SchedulerCache) updatePod(pod *v1.Pod) bool {
 				}
 				cache.updatePVCRefCounts(nodeInfo, false)
 				cache.invalidateAffinityLists(nodeInfo, affinityBefore, antiAffinityBefore, nonHostAntiAffinityBefore)
-			}
-			if pod.Spec.NodeName == "" && cache.isAssumedPod(key) {
-				// new pod wasn't assigned to a node, but the pod is assumed on one, so use the
-				// existing assignment until the result of the bind shows up. Only assumed pods
-				// keep their assignment: a forgotten pod must not have it resurrected here.
-				// Copy before updating, the pod passed in can be owned by the informer cache.
-				pod = pod.DeepCopy()
-				pod.Spec.NodeName = nodeName
 			}
 		}
 		delete(cache.assignedPods, key)
@@ -526,6 +527,15 @@ func (cache *SchedulerCache) assumePod(pod *v1.Pod, allBound bool) {
 	cache.assumedPods[key] = allBound
 }
 
+// FinishBinding confirms a successful bind before the next pod update.
+func (cache *SchedulerCache) FinishBinding(key, node string) {
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+	if pod := cache.podsMap[key]; pod != nil && pod.Spec.NodeName == node {
+		delete(cache.assumedPods, key)
+	}
+}
+
 func (cache *SchedulerCache) ForgetPod(pod *v1.Pod) {
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
@@ -542,22 +552,17 @@ func (cache *SchedulerCache) forgetPod(pod *v1.Pod) {
 		zap.String("podName", pod.Name),
 		zap.String("podKey", key))
 
-	// a pod that is no longer assumed has been bound already: its assignment is real and is kept
-	revert := cache.isAssumedPod(key) && pod.Spec.NodeName != ""
-
-	// remove the assumed state first: updatePod preserves the assignment of an assumed pod
-	delete(cache.assumedPods, key)
-
-	if revert {
-		// the pod was never bound to the node it was assumed on, revert the assignment.
-		// Copy before updating, the pod passed in can be shared with the caller.
-		unassigned := pod.DeepCopy()
-		unassigned.Spec.NodeName = ""
-		pod = unassigned
+	// A bind can finish between looking up the pod and forgetting it.
+	// Only roll back a live assumption, using the current cached pod.
+	if !cache.isAssumedPod(key) {
+		return
 	}
-
-	// update the pod in cache
-	cache.updatePod(pod)
+	delete(cache.assumedPods, key)
+	if current := cache.podsMap[key]; current != nil && utils.IsAssignedPod(current) {
+		unassigned := current.DeepCopy()
+		unassigned.Spec.NodeName = ""
+		cache.updatePod(unassigned)
+	}
 }
 
 // Implement k8s.io/client-go/listers/core/v1#PodLister interface

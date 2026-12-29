@@ -51,6 +51,13 @@ func TestUpdateAllocation_NewTask(t *testing.T) {
 	defer dispatcher.UnregisterAllEventHandlers()
 	defer dispatcher.Stop()
 
+	provider, ok := context.apiProvider.(*client.MockedAPIProvider)
+	assert.Assert(t, ok)
+	provider.MockBindFn(func(_ *v1.Pod, _ string) error {
+		assert.Check(t, context.schedulerCache.IsAssumedPod(taskUID1))
+		return nil
+	})
+
 	err := callback.UpdateAllocation(&si.AllocationResponse{
 		New: []*si.Allocation{
 			{
@@ -61,12 +68,12 @@ func TestUpdateAllocation_NewTask(t *testing.T) {
 		},
 	})
 	assert.NilError(t, err, "error updating allocation")
-	assert.Assert(t, context.schedulerCache.IsAssumedPod(taskUID1))
 	task := context.getTask(appID, taskUID1)
 	err = utils.WaitForCondition(func() bool {
 		return task.GetTaskState() == TaskStates().Bound
 	}, 10*time.Millisecond, time.Second)
 	assert.NilError(t, err, "task has not transitioned to Bound state")
+	assert.Assert(t, !context.schedulerCache.IsAssumedPod(taskUID1))
 }
 
 func TestUpdateAllocation_NewTask_TaskNotFound(t *testing.T) {
@@ -255,11 +262,72 @@ func TestUpdateAllocation_NewTask_PodAlreadyAssigned(t *testing.T) {
 		},
 	})
 	assert.NilError(t, err, "error updating allocation")
-	assert.Assert(t, context.schedulerCache.IsAssumedPod(taskUID1))
+	assert.Assert(t, !context.schedulerCache.IsAssumedPod(taskUID1))
 	task := context.getTask(appID, taskUID1)
 	assert.Equal(t, TaskStates().Bound, task.GetTaskState())
 	assert.Equal(t, fakeNodeName, task.nodeName)
 	assert.Equal(t, TaskSchedAllocated, task.schedulingState)
+}
+
+// captureRestoration records the first allocation and fails the test on a duplicate.
+func captureRestoration(t *testing.T, context *Context) (*client.MockedAPIProvider, func() *si.Allocation) {
+	t.Helper()
+	provider, ok := context.apiProvider.(*client.MockedAPIProvider)
+	assert.Assert(t, ok)
+	var restored atomic.Pointer[si.Allocation]
+	provider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+		for _, alloc := range request.Allocations {
+			assert.Check(t, restored.CompareAndSwap(nil, alloc), "allocation restored twice")
+		}
+		return nil
+	})
+	return provider, restored.Load
+}
+
+func TestRestoreBoundPodBeforeInformerUpdate(t *testing.T) {
+	for name, assigned := range map[string]bool{"NewBinding": false, "ExistingBinding": true} {
+		t.Run(name, func(t *testing.T) {
+			callback, context := initCallbackTest(t, assigned, false)
+			defer dispatcher.UnregisterAllEventHandlers()
+			defer dispatcher.Stop()
+
+			task := context.getTask(appID, taskUID1)
+			pod := task.GetTaskPod()
+			node := context.schedulerCache.GetNode(fakeNodeName).Node()
+			alloc := &si.Allocation{ApplicationID: appID, AllocationKey: taskUID1, NodeID: fakeNodeName}
+			assert.NilError(t, callback.UpdateAllocation(&si.AllocationResponse{New: []*si.Allocation{alloc}}))
+			assert.NilError(t, utils.WaitForCondition(func() bool {
+				return task.GetTaskState() == TaskStates().Bound
+			}, 10*time.Millisecond, time.Second))
+
+			// The node disappears after binding, before the next pod update.
+			_, restored := captureRestoration(t, context)
+			if !assigned {
+				// An update accepted by the task before Bind returned can reach
+				// the cache after the binding was confirmed.
+				context.schedulerCache.UpdatePod(pod)
+				assert.Equal(t, context.schedulerCache.GetPod(taskUID1).Spec.NodeName, fakeNodeName)
+				assert.Equal(t, pod.Spec.NodeName, "")
+			}
+			context.deleteNode(node)
+			if !assigned {
+				// A pending update queued before the bind must not undo it.
+				context.UpdatePod(pod, pod.DeepCopy())
+			}
+			context.addNode(node)
+			got := restored()
+			assert.Assert(t, got != nil, "allocation was not restored on registration")
+			assert.Equal(t, got.AllocationKey, taskUID1)
+			assert.Equal(t, got.NodeID, fakeNodeName)
+
+			// Replaying the delayed notification must not restore a second allocation.
+			running := pod.DeepCopy()
+			running.Spec.NodeName = fakeNodeName
+			running.Status.Phase = v1.PodRunning
+			context.UpdatePod(pod, running)
+			context.UpdatePod(running, running.DeepCopy())
+		})
+	}
 }
 
 func TestUpdateAllocation_NewTask_ReservesDRADevice(t *testing.T) {

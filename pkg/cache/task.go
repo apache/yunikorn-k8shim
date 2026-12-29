@@ -461,6 +461,7 @@ func (task *Task) postTaskAllocated() {
 				fmt.Sprintf("Failed to bind %s to node %s, it will be retried", alias, nodeName))
 			return
 		}
+		task.context.schedulerCache.FinishBinding(task.taskID, nodeName)
 		// post a message to indicate the pod gets its allocation
 		events.GetRecorder().Eventf(pod.DeepCopy(),
 			nil, v1.EventTypeNormal, "Scheduled", "Scheduled",
@@ -845,9 +846,18 @@ func (task *Task) rescheduleOnBindFailure(allocationKey, nodeID string, cycleSta
 }
 
 func (task *Task) SetTaskPod(pod *v1.Pod) {
+	task.setTaskPod(pod)
+}
+
+// setTaskPod returns false for a stale update queued before binding succeeded.
+func (task *Task) setTaskPod(pod *v1.Pod) bool {
 	task.lock.Lock()
 	defer task.lock.Unlock()
 
+	if !utils.IsAssignedPod(pod) && !utils.IsPodTerminated(pod) &&
+		(task.schedulingState == TaskSchedAllocated || task.GetTaskState() == TaskStates().Bound) {
+		return false
+	}
 	task.pod = pod
 	oldResource := task.resource
 	newResource := common.GetPodResource(pod)
@@ -858,4 +868,5 @@ func (task *Task) SetTaskPod(pod *v1.Pod) {
 		// update allocation in core
 		task.updateAllocation()
 	}
+	return true
 }
