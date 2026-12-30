@@ -427,7 +427,7 @@ func (cache *SchedulerCache) updatePod(pod *v1.Pod) bool {
 			affinityBefore := len(nodeInfo.PodsWithAffinity)
 			antiAffinityBefore := len(nodeInfo.PodsWithRequiredAntiAffinity)
 			nonHostAntiAffinityBefore := len(nodeInfo.PodsWithRequiredNonHostScopedAntiAffinity)
-			nodeInfo.AddPod(pod)
+			nodeInfo.AddPodInfo(podInfoForNode(pod))
 			cache.assignedPods[key] = pod.Spec.NodeName
 			cache.invalidateAffinityLists(nodeInfo, affinityBefore, antiAffinityBefore, nonHostAntiAffinityBefore)
 			cache.updatePVCRefCounts(nodeInfo, false)

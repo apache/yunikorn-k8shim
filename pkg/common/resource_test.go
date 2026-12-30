@@ -25,7 +25,10 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apiserver/pkg/util/feature"
+	featuretest "k8s.io/component-base/featuregate/testing"
 	k8res "k8s.io/component-helpers/resource"
+	"k8s.io/kubernetes/pkg/features"
 
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	"github.com/apache/yunikorn-k8shim/pkg/plugin/predicates"
@@ -618,6 +621,297 @@ func TestGetPodResourcesWithPodLevelRequests(t *testing.T) {
 	assert.Equal(t, res.Resources["pods"].GetValue(), int64(1))
 	_, invalidOk := res.Resources["invalid"]
 	assert.Assert(t, !invalidOk, "invalid should not be present")
+}
+
+func TestGetPodResourcePodLevelResize(t *testing.T) {
+	cpu := func(value string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(value)}
+	}
+	pod := &v1.Pod{Spec: v1.PodSpec{
+		Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: cpu("250m")}}},
+		Resources:  &v1.ResourceRequirements{Requests: cpu("1")},
+		Overhead:   cpu("50m"),
+	}}
+	for _, tc := range []struct {
+		name, allocated, applied, reason string
+		want                             int64
+	}{
+		{"allocation pending", "1550m", "1300m", "", 1550},
+		{"actuation pending", "1050m", "1300m", "", 1300},
+		{"settled", "1050m", "1050m", "", 1050},
+		{"infeasible", "550m", "550m", v1.PodReasonInfeasible, 550},
+		{"deferred", "550m", "550m", v1.PodReasonDeferred, 1050},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pod.DeepCopy()
+			p.Status.AllocatedResources = cpu(tc.allocated)
+			p.Status.Resources = &v1.ResourceRequirements{Requests: cpu(tc.applied)}
+			if tc.reason != "" {
+				p.Status.Conditions = []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: tc.reason}}
+			}
+			before := p.DeepCopy()
+			got := GetPodResource(p)
+			assert.Equal(t, got.Resources[siCommon.CPU].GetValue(), tc.want)
+			assert.Equal(t, got.Resources["pods"].GetValue(), int64(1))
+			assert.DeepEqual(t, p, before)
+		})
+	}
+}
+
+func TestGetPodResourceInfeasiblePodMemory(t *testing.T) {
+	const hugePages = v1.ResourceName("hugepages-2Mi")
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			Resources: &v1.ResourceRequirements{Requests: v1.ResourceList{
+				v1.ResourceMemory: resource.MustParse("0.5Gi"),
+				hugePages:         resource.MustParse("4Mi"),
+			}},
+			Overhead: v1.ResourceList{v1.ResourceMemory: resource.MustParse("8Mi"), hugePages: resource.MustParse("2Mi")},
+		},
+		Status: v1.PodStatus{
+			AllocatedResources: v1.ResourceList{v1.ResourceMemory: resource.MustParse("264Mi")},
+			Resources:          &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")}},
+		},
+	}
+	before := pod.DeepCopy()
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.Memory].GetValue(), int64(520<<20))
+	assert.DeepEqual(t, pod, before)
+
+	pod.Status.Resize = v1.PodResizeStatusInfeasible
+	got := GetPodResource(pod)
+	assert.Equal(t, got.Resources[siCommon.Memory].GetValue(), int64(264<<20))
+	assert.Equal(t, got.Resources[string(hugePages)].GetValue(), int64(6<<20))
+}
+
+func TestGetPodResourcePartialPodStatus(t *testing.T) {
+	requests := v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("256Mi")}
+	previous := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("512Mi")}
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: requests}}},
+		},
+		Status: v1.PodStatus{
+			AllocatedResources: requests.DeepCopy(),
+			Resources:          &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")}},
+			ContainerStatuses:  []v1.ContainerStatus{{Name: "app", AllocatedResources: requests.DeepCopy(), Resources: &v1.ResourceRequirements{Requests: previous}}},
+		},
+	}
+	// With both pod reports available, Kubernetes uses the pod totals even
+	// if the kubelet could not read back the applied CPU request.
+	got := GetPodResource(pod)
+	assert.Equal(t, got.Resources[siCommon.CPU].GetValue(), int64(500))
+	assert.Equal(t, got.Resources[siCommon.Memory].GetValue(), int64(256<<20))
+	pod.Status.Resources.Requests[v1.ResourceCPU] = resource.MustParse("0")
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.CPU].GetValue(), int64(500))
+	pod.Status.Resources.Requests[v1.ResourceCPU] = resource.MustParse("800m")
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.CPU].GetValue(), int64(800))
+
+	// Without an applied report, the container still supplies the old CPU.
+	pod.Status.Resources = nil
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.CPU].GetValue(), int64(1000))
+
+	// An allocation can precede application of a smaller pod budget.
+	budget := v1.ResourceList{v1.ResourceCPU: resource.MustParse("600m")}
+	pod.Spec.Resources = &v1.ResourceRequirements{Requests: budget}
+	pod.Status.AllocatedResources = budget.DeepCopy()
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.CPU].GetValue(), int64(1000))
+	pod.Status.AllocatedResources = nil
+	pod.Status.Resources = &v1.ResourceRequirements{Requests: budget.DeepCopy()}
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.CPU].GetValue(), int64(600))
+}
+
+func TestGetPodResourceStaticBudgetOnRejectedResize(t *testing.T) {
+	// A node without pod-level resize support reports only container values.
+	// Rejecting the container memory increase must not shrink the pod CPU budget.
+	current := v1.ResourceList{v1.ResourceCPU: resource.MustParse("250m"), v1.ResourceMemory: resource.MustParse("256Mi")}
+	requests := current.DeepCopy()
+	requests[v1.ResourceMemory] = resource.MustParse("512Mi")
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: requests}}},
+			Resources:  &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}},
+		},
+		Status: v1.PodStatus{
+			Conditions:        []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonInfeasible}},
+			ContainerStatuses: []v1.ContainerStatus{{Name: "app", AllocatedResources: current, Resources: &v1.ResourceRequirements{Requests: current}}},
+		},
+	}
+	got := GetPodResource(pod)
+	assert.Equal(t, got.Resources[siCommon.CPU].GetValue(), int64(1000))
+	assert.Equal(t, got.Resources[siCommon.Memory].GetValue(), int64(256<<20))
+
+	// Without a pod budget, preserve the request of a container still starting.
+	pod.Spec.Resources = nil
+	pod.Spec.Containers = append(pod.Spec.Containers, v1.Container{
+		Name: "worker", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("750m")}},
+	})
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, v1.ContainerStatus{
+		Name: "worker", State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+	})
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.CPU].GetValue(), int64(1000))
+}
+
+func TestGetPodResourceRejectedDuringResize(t *testing.T) {
+	requests := func(cpu, memory string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(cpu), v1.ResourceMemory: resource.MustParse(memory)}
+	}
+	// An earlier CPU increase was allocated but has not yet taken effect.
+	// The node rejects a subsequent memory increase and has no pod totals.
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: requests("1", "512Mi")}}},
+			Overhead:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("50m")},
+		},
+		Status: v1.PodStatus{
+			Conditions: []v1.PodCondition{
+				{Type: v1.PodResizeInProgress, Status: v1.ConditionTrue, ObservedGeneration: 2},
+				{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonInfeasible, ObservedGeneration: 3},
+			},
+			ContainerStatuses: []v1.ContainerStatus{{
+				Name: "app", AllocatedResources: requests("1", "256Mi"),
+				Resources: &v1.ResourceRequirements{Requests: requests("500m", "256Mi")},
+			}},
+		},
+	}
+	check := func(cpu, memoryMi int64) {
+		t.Helper()
+		before := pod.DeepCopy()
+		got := GetPodResource(pod)
+		assert.Equal(t, got.Resources[siCommon.CPU].GetValue(), cpu)
+		assert.Equal(t, got.Resources[siCommon.Memory].GetValue(), memoryMi<<20)
+		assert.DeepEqual(t, pod, before)
+	}
+	check(1050, 256)
+
+	// With only an allocation, the rejected 512Mi must still be excluded.
+	applied := pod.Status.ContainerStatuses[0].Resources
+	pod.Status.ContainerStatuses[0].Resources = nil
+	check(1050, 256)
+	pod.Status.ContainerStatuses[0].Resources = applied
+
+	// A worker still starting has no status yet. Keep its requested resources.
+	pod.Spec.Containers = append(pod.Spec.Containers, v1.Container{
+		Name: "worker", Resources: v1.ResourceRequirements{Requests: requests("750m", "128Mi")},
+	})
+	check(1800, 384)
+
+	// With a matching decrease on the worker, both totals are 1750m before overhead.
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, v1.ContainerStatus{
+		Name: "worker", AllocatedResources: requests("750m", "128Mi"),
+		Resources: &v1.ResourceRequirements{Requests: requests("1250m", "128Mi")},
+	})
+	check(1800, 384)
+}
+
+func TestGetPodResourceRejectedFirstRequest(t *testing.T) {
+	memory := func(value string) v1.ResourceRequirements {
+		return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse(value)}}
+	}
+	app := memory("256Mi")
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{Containers: []v1.Container{
+			{Name: "app", Resources: app},
+			{Name: "worker", Resources: memory("512Mi")},
+		}},
+		Status: v1.PodStatus{
+			Conditions: []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonInfeasible}},
+			ContainerStatuses: []v1.ContainerStatus{
+				{Name: "app", Resources: app.DeepCopy()},
+				{Name: "worker", Resources: &v1.ResourceRequirements{}},
+			},
+		},
+	}
+
+	// The worker reported no requests before its first memory increase was denied.
+	before := pod.DeepCopy()
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.Memory].GetValue(), int64(256<<20))
+	assert.DeepEqual(t, pod, before)
+
+	// A worker with no report at all may still be starting. Keep its request.
+	pod.Status.ContainerStatuses[1].Resources = nil
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.Memory].GetValue(), int64(768<<20))
+}
+
+func TestGetPodResourceMixedResize(t *testing.T) {
+	// With pod-level request defaulting disabled, only CPU has a pod budget.
+	// A pod CPU budget must not mask a concurrent container memory increase.
+	previous := v1.ResourceList{v1.ResourceCPU: resource.MustParse("600m"), v1.ResourceMemory: resource.MustParse("256Mi")}
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			Resources: &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1250m")}},
+			Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{
+				v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("896Mi"),
+			}}}},
+		},
+		Status: v1.PodStatus{
+			AllocatedResources: previous.DeepCopy(),
+			Resources:          &v1.ResourceRequirements{Requests: previous.DeepCopy()},
+			Conditions:         []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferred}},
+		},
+	}
+
+	got := GetPodResource(pod)
+	assert.Equal(t, got.Resources[siCommon.CPU].GetValue(), int64(1250))
+	assert.Equal(t, got.Resources[siCommon.Memory].GetValue(), int64(896<<20))
+
+	pod.Status.Conditions[0].Reason = v1.PodReasonInfeasible
+	got = GetPodResource(pod)
+	assert.Equal(t, got.Resources[siCommon.CPU].GetValue(), int64(600))
+	assert.Equal(t, got.Resources[siCommon.Memory].GetValue(), int64(256<<20))
+}
+
+func TestGetPodResourceResizeWithClaim(t *testing.T) {
+	featuretest.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.DRANodeAllocatableResources, true)
+	claim := "device"
+	delta := resource.MustParse("128Mi")
+	old := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("896Mi")}
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			Resources:      &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}},
+			ResourceClaims: []v1.PodResourceClaim{{Name: claim, ResourceClaimName: &claim}},
+			Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{
+				Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("896Mi")},
+				Claims:   []v1.ResourceClaim{{Name: claim}},
+			}}},
+		},
+		Status: v1.PodStatus{
+			AllocatedResources: old,
+			Resources:          &v1.ResourceRequirements{Requests: old.DeepCopy()},
+			NodeAllocatableResourceClaimStatuses: []v1.NodeAllocatableResourceClaimStatus{{
+				ResourceClaimName: claim, Mapping: []v1.NodeAllocatableMappedResources{{Name: v1.ResourceMemory, Quantity: &delta}},
+			}},
+		},
+	}
+	// The new container request happens to equal the old total including the claim.
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.Memory].GetValue(), int64(1024<<20))
+	pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonInfeasible}}
+	assert.Equal(t, GetPodResource(pod).Resources[siCommon.Memory].GetValue(), int64(896<<20))
+}
+
+func TestGetPodResourceStableAcrossCPUReadback(t *testing.T) {
+	cpu := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}
+	applied := cpu.DeepCopy()
+	applied[v1.ResourceMemory] = resource.MustParse("0")
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: cpu}}}},
+		Status: v1.PodStatus{
+			AllocatedResources: cpu.DeepCopy(),
+			Resources:          &v1.ResourceRequirements{},
+			ContainerStatuses:  []v1.ContainerStatus{{Name: "app", AllocatedResources: cpu.DeepCopy(), Resources: &v1.ResourceRequirements{Requests: applied}}},
+		},
+	}
+
+	// A runtime can report zero memory for a CPU-only container. Receiving
+	// the first pod CPU reading must not trigger a new allocation update.
+	legacy := pod.DeepCopy()
+	legacy.Status.AllocatedResources = nil
+	legacy.Status.Resources = nil
+	before := GetPodResource(pod)
+	assert.Assert(t, Equals(GetPodResource(legacy), before))
+	pod.Status.Resources.Requests = cpu.DeepCopy()
+	after := GetPodResource(pod)
+	assert.Assert(t, Equals(before, after))
+	assert.Equal(t, after.Resources[siCommon.CPU].GetValue(), int64(1000))
 }
 
 //nolint:funlen

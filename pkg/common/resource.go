@@ -20,13 +20,15 @@ package common
 
 import (
 	"maps"
+	"slices"
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apiserver/pkg/util/feature"
 	helpers "k8s.io/component-helpers/resource"
+	"k8s.io/kubernetes/pkg/features"
 
-	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 	siCommon "github.com/apache/yunikorn-scheduler-interface/lib/go/common"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
@@ -88,17 +90,19 @@ func GetPodResource(pod *v1.Pod) *si.Resource {
 	// alpha: v1.32
 	// beta: v1.33
 	if pod.Spec.Resources != nil && len(pod.Spec.Resources.Requests) > 0 {
-		// pod-level resources, if present, override sum of container-level resources
-		// only memory and cpu are supported
+		// Pod-level requests override the corresponding container totals.
 		maps.Copy(podResource.Resources, getPodLevelResource(pod.Spec.Resources.Requests).GetResources())
 	}
 
 	// K8s EnableOverHead feature:
 	// Enables PodOverhead, for accounting pod overheads which are specific to a given RuntimeClass
+	var podOverHeadResource *si.Resource
 	if pod.Spec.Overhead != nil {
-		podOverHeadResource := getResource(pod.Spec.Overhead)
+		podOverHeadResource = getResource(pod.Spec.Overhead)
 		podResource = Add(podResource, podOverHeadResource)
-		// Logging the overall pod size and pod overhead
+	}
+	applyPodResizeStatus(pod, podResource, containerStatuses)
+	if podOverHeadResource != nil {
 		log.Log(log.ShimResources).Debug("Pod overhead specified, overall pod size adjusted",
 			zap.String("taskID", string(pod.UID)),
 			zap.Stringer("overallSize", podResource),
@@ -126,19 +130,164 @@ func computeContainerResource(pod *v1.Pod, container *v1.Container, containerSta
 	return combined
 }
 
-// isResizeInfeasible determines if a currently in-progress pod resize is infeasible. This takes into account both the
-// current pod.Status.Resize field as well as the upcoming PodResizePending pod condition (in spec, but not yet
-// implemented).
+// Older kubelets report the decision in status.resize instead of a condition.
 func isResizeInfeasible(pod *v1.Pod) bool {
-	if pod.Status.Resize == v1.PodResizeStatusInfeasible {
-		return true
+	return pod.Status.Resize == v1.PodResizeStatusInfeasible || helpers.IsPodResizeInfeasible(pod)
+}
+
+// PodResizeRequests returns millicores and bytes for node capacity checks.
+// With pod-level reports, use the same calculation as GetPodResource without
+// building a scheduler-interface resource for each container.
+func PodResizeRequests(pod *v1.Pod) (int64, int64) {
+	var total *si.Resource
+	if len(pod.Status.AllocatedResources) == 0 && (pod.Status.Resources == nil || len(pod.Status.Resources.Requests) == 0) {
+		total = GetPodResource(pod)
+	} else {
+		total = &si.Resource{Resources: make(map[string]*si.Quantity, 2)}
+		applyPodResizeStatus(pod, total, nil)
 	}
-	for _, condition := range pod.Status.Conditions {
-		if condition.Type == constants.PodStatusPodResizePending && condition.Reason == string(v1.PodResizeStatusInfeasible) {
-			return true
+	return total.Resources[siCommon.CPU].GetValue(), total.Resources[siCommon.Memory].GetValue()
+}
+
+// applyPodResizeStatus accounts for the largest of the allocated, applied and
+// requested totals for each resizable resource. Ignore the requested size only
+// when the resize is infeasible. Deferred requests can still be granted.
+func applyPodResizeStatus(pod *v1.Pod, total *si.Resource, statuses map[string]*v1.ContainerStatus) {
+	allocated := pod.Status.AllocatedResources
+	var applied v1.ResourceList
+	if pod.Status.Resources != nil {
+		applied = pod.Status.Resources.Requests
+	}
+	infeasible := isResizeInfeasible(pod)
+	withClaims := len(pod.Status.NodeAllocatableResourceClaimStatuses) > 0 && feature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources)
+	opts := helpers.PodResourcesOptions{ExcludeOverhead: true, UseDRANodeAllocatableResourceClaimStatus: withClaims}
+	noReports := len(allocated) == 0 && len(applied) == 0
+	var requests, fallback v1.ResourceList
+	switch {
+	case noReports && infeasible:
+		// Kubelets without pod totals can still have a previous resize in
+		// flight. Its allocation may be larger than the applied requests.
+		requests = admittedPodRequests(pod, statuses, opts)
+	case (!noReports || withClaims) && (allocated == nil || applied == nil):
+		// A missing report needs a fallback. A missing key in a report does not.
+		fallback = containerResizeRequests(pod, opts)
+		// An applied pod budget overrides container totals. If that whole
+		// report is missing, a container may still be using its old size.
+		if pod.Spec.Resources != nil {
+			for name := range pod.Spec.Resources.Requests {
+				if _, ok := applied[name]; ok {
+					delete(fallback, name)
+				}
+			}
 		}
 	}
-	return false
+
+	for _, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+		key := string(name)
+		if name == v1.ResourceCPU {
+			key = siCommon.CPU
+		}
+		if noReports && !infeasible && !withClaims {
+			// Drop implicit zeroes from runtime readbacks before the first
+			// pod report. Keep explicit zero requests and existing allocations.
+			if q := total.Resources[key]; q == nil || q.Value != 0 {
+				continue
+			}
+		}
+		reserved, hasAllocation := allocated[name]
+		current, hasApplied := applied[name]
+		// Only GetPodResource has already checked the containers for this key.
+		if statuses != nil && !withClaims && !infeasible && !hasAllocation && !hasApplied && total.Resources[key] == nil {
+			continue
+		}
+		reported := max(requestValue(name, reserved), requestValue(name, current))
+		// Avoid recomputing requests in steady state.
+		if !withClaims && hasAllocation && hasApplied && total.Resources[key] != nil && total.Resources[key].Value == reported {
+			continue
+		}
+		if !infeasible && requests == nil {
+			requests = podResizeTarget(pod, opts)
+		}
+		request, present := requests[name]
+		// A zero reported only by a container must not introduce a new resource key.
+		if value, ok := fallback[name]; ok && value.Cmp(request) > 0 {
+			request, present = value, true
+		}
+
+		// Kubelet reports can already include overhead. Add it only to the
+		// request, which may share a decimal quantity with the informer.
+		if overhead, ok := pod.Spec.Overhead[name]; ok {
+			request = request.DeepCopy()
+			request.Add(overhead)
+			present = true
+		}
+		if !present && !hasAllocation && !hasApplied {
+			delete(total.Resources, key)
+			continue
+		}
+		total.Resources[key] = &si.Quantity{Value: max(reported, requestValue(name, request))}
+	}
+}
+
+func podResizeTarget(pod *v1.Pod, opts helpers.PodResourcesOptions) v1.ResourceList {
+	// When both budgets are set, neither depends on container aggregation.
+	if resources := pod.Spec.Resources; resources != nil {
+		_, cpu := resources.Requests[v1.ResourceCPU]
+		_, memory := resources.Requests[v1.ResourceMemory]
+		if cpu && memory {
+			return resources.Requests
+		}
+	}
+	return helpers.PodRequests(pod, opts)
+}
+
+// Without pod reports, a fixed pod budget still applies. Replace rejected
+// container requests with the last known allocation, leaving containers
+// that have not reported any resources (e.g. still starting) intact.
+func admittedPodRequests(pod *v1.Pod, statuses map[string]*v1.ContainerStatus, opts helpers.PodResourcesOptions) v1.ResourceList {
+	admitted := func(containers []v1.Container) []v1.Container {
+		result := slices.Clone(containers)
+		for i := range result {
+			status := statuses[result[i].Name]
+			if status == nil {
+				continue
+			}
+			if status.AllocatedResources != nil {
+				result[i].Resources.Requests = status.AllocatedResources
+			} else if status.Resources != nil {
+				// An empty report means no previous requests. Falling back to
+				// the spec here would count a rejected first request.
+				result[i].Resources.Requests = status.Resources.Requests
+			}
+		}
+		return result
+	}
+	local := *pod
+	local.Spec.Containers = admitted(pod.Spec.Containers)
+	local.Spec.InitContainers = admitted(pod.Spec.InitContainers)
+	// The local spec no longer includes the rejected target. Compare whole
+	// allocated and applied totals so container peaks are not added together.
+	local.Status.Conditions = nil
+	opts.UseStatusResources = true
+	return helpers.PodRequests(&local, opts)
+}
+
+func containerResizeRequests(pod *v1.Pod, opts helpers.PodResourcesOptions) v1.ResourceList {
+	// The Kubernetes helper checks the condition, not the legacy resize field.
+	if pod.Status.Resize == v1.PodResizeStatusInfeasible {
+		local := *pod
+		local.Status.Conditions = []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonInfeasible}}
+		pod = &local
+	}
+	opts.UseStatusResources = true
+	return helpers.AggregateContainerRequests(pod, opts)
+}
+
+func requestValue(name v1.ResourceName, q resource.Quantity) int64 {
+	if name == v1.ResourceCPU {
+		return q.MilliValue()
+	}
+	return q.Value()
 }
 
 // updateMax merges two resource lists into the leftmost, taking the max values of each resource type.
