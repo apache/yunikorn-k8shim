@@ -218,7 +218,7 @@ func verifyAppCompleted(appID string) {
 func verifyPodRuns(appID string, initPod *v1.Pod) {
 	pod, err := kClient.CreatePod(initPod, dev)
 	Ω(err).NotTo(HaveOccurred())
-	Ω(pod.Labels[constants.LabelApplicationID]).To(gomega.Equal(appID))
+	Ω(utils.GetApplicationIDValue(pod)).To(gomega.Equal(appID))
 	err = kClient.WaitForPodRunning(dev, pod.Name, 60*time.Second)
 	Ω(err).NotTo(HaveOccurred())
 	err = restClient.WaitForAppStateTransition(configmanager.DefaultPartition, "root."+dev, appID,
