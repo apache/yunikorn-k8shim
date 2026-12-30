@@ -179,10 +179,9 @@ func (nc SchedulerKubeClient) Get(podNamespace string, podName string) (*v1.Pod,
 	return pod, nil
 }
 
-func (nc SchedulerKubeClient) UpdateStatus(ctx context.Context, pod *v1.Pod) (*v1.Pod, error) {
+func (nc SchedulerKubeClient) UpdateStatus(ctx context.Context, pod *v1.Pod, update func(*v1.PodStatus)) (*v1.Pod, error) {
 	var updatedPod *v1.Pod
 	var updateErr error
-	newPodStatus := pod.Status
 	// In case of conflicts, retry using the logic in
 	// https://github.com/kubernetes/client-go/blob/v0.21.1/examples/create-update-delete-deployment/main.go#L118-L121
 	retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -196,7 +195,11 @@ func (nc SchedulerKubeClient) UpdateStatus(ctx context.Context, pod *v1.Pod) (*v
 				zap.Error(getErr))
 			return getErr
 		}
-		latestPod.Status = newPodStatus
+		// the pod may have been deleted and recreated with the same name
+		if latestPod.UID != pod.UID {
+			return fmt.Errorf("pod %s/%s has UID %s, expected %s", pod.Namespace, pod.Name, latestPod.UID, pod.UID)
+		}
+		update(&latestPod.Status)
 
 		if updatedPod, updateErr = nc.clientSet.CoreV1().Pods(pod.Namespace).UpdateStatus(ctx, latestPod, apis.UpdateOptions{}); updateErr != nil {
 			log.Log(log.ShimClient).Warn("failed to update pod status",
@@ -221,6 +224,6 @@ func (nc SchedulerKubeClient) UpdateStatus(ctx context.Context, pod *v1.Pod) (*v
 	log.Log(log.ShimClient).Info("Successfully updated pod status",
 		zap.String("namespace", pod.Namespace),
 		zap.String("podName", pod.Name),
-		zap.Stringer("newStatus", &pod.Status))
+		zap.Stringer("newStatus", &updatedPod.Status))
 	return updatedPod, nil
 }

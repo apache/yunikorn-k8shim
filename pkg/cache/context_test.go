@@ -2346,10 +2346,19 @@ func TestCtxUpdatePodCondition(t *testing.T) {
 	updated = context.updatePodCondition(t.Context(), task, &condition)
 	assert.Equal(t, false, updated)
 
-	// update status
+	// update status, keeping what was written after the task was created
+	kubeClient := context.apiProvider.GetAPIs().KubeClient
+	latest := pod.DeepCopy()
+	latest.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{{Name: "gpu", ResourceClaimName: new("pod-gpu")}}
+	_, err := kubeClient.Create(t.Context(), latest)
+	assert.NilError(t, err)
 	condition.Status = v1.ConditionFalse
 	updated = context.updatePodCondition(t.Context(), task, &condition)
 	assert.Equal(t, true, updated)
+	stored, err := kubeClient.Get(pod.Namespace, pod.Name)
+	assert.NilError(t, err)
+	assert.Equal(t, stored.Status.Conditions[0].Status, v1.ConditionFalse)
+	assert.DeepEqual(t, stored.Status.ResourceClaimStatuses, latest.Status.ResourceClaimStatuses)
 }
 
 func TestGetExistingAllocation(t *testing.T) {
