@@ -2298,6 +2298,39 @@ func TestDeletePriorityClass(t *testing.T) {
 	context.deletePriorityClass(pc)
 	result = context.schedulerCache.GetPriorityClass("pc-test")
 	assert.Assert(t, result == nil)
+
+	// a delete missed by the watch arrives as a tombstone
+	context.addPriorityClass(pc)
+	assert.Assert(t, context.schedulerCache.GetPriorityClass("pc-test") != nil)
+	context.deletePriorityClass(cache.DeletedFinalStateUnknown{Key: "pc-test", Obj: pc})
+	result = context.schedulerCache.GetPriorityClass("pc-test")
+	assert.Assert(t, result == nil, "priority class not removed on tombstone delete")
+}
+
+func TestDeleteConfigMaps(t *testing.T) {
+	context := initContextForTest()
+	cm := &v1.ConfigMap{
+		ObjectMeta: apis.ObjectMeta{
+			Name:      constants.ConfigMapName,
+			Namespace: context.namespace,
+		},
+	}
+
+	context.addConfigMaps(cm)
+	assert.Equal(t, context.configMaps[1], cm, "config map not set on add")
+	context.deleteConfigMaps(cm)
+	assert.Assert(t, context.configMaps[1] == nil, "config map not removed on delete")
+
+	// a delete missed by the watch arrives as a tombstone: the filter passes it on
+	context.addConfigMaps(cm)
+	assert.Equal(t, context.configMaps[1], cm, "config map not set on add")
+	tombstone := cache.DeletedFinalStateUnknown{Key: cm.Namespace + "/" + cm.Name, Obj: cm}
+	assert.Assert(t, context.filterConfigMaps(tombstone), "tombstone should pass the filter")
+	context.deleteConfigMaps(tombstone)
+	assert.Assert(t, context.configMaps[1] == nil, "config map not removed on tombstone delete")
+
+	// a tombstone without a config map is ignored
+	context.deleteConfigMaps(cache.DeletedFinalStateUnknown{Key: "unknown", Obj: "not a config map"})
 }
 
 func TestCtxUpdatePodCondition(t *testing.T) {

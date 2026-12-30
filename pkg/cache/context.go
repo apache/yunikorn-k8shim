@@ -696,9 +696,12 @@ func (ctx *Context) deleteConfigMaps(obj any) {
 	case *v1.ConfigMap:
 		configmap = t
 	case cache.DeletedFinalStateUnknown:
-		configmap = utils.Convert2ConfigMap(obj)
+		configmap = utils.Convert2ConfigMap(t.Obj)
 	default:
 		log.Log(log.ShimContext).Warn("unable to convert to configmap")
+		return
+	}
+	if configmap == nil {
 		return
 	}
 
@@ -749,7 +752,7 @@ func (ctx *Context) deletePriorityClass(obj any) {
 	case *schedulingv1.PriorityClass:
 		priorityClass = t
 	case cache.DeletedFinalStateUnknown:
-		priorityClass = utils.Convert2PriorityClass(obj)
+		priorityClass = utils.Convert2PriorityClass(t.Obj)
 	default:
 		log.Log(log.ShimContext).Warn("unable to convert to priorityClass")
 		return

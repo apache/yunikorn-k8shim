@@ -133,7 +133,7 @@ func (h *namespaceUpdateHandler) OnDelete(obj any) {
 	case *v1.Namespace:
 		ns = t
 	case cache.DeletedFinalStateUnknown:
-		ns = convert2Namespace(obj)
+		ns = convert2Namespace(t.Obj)
 	default:
 		log.Log(log.Admission).Warn("unable to convert to Namespace")
 		return

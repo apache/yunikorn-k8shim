@@ -26,6 +26,7 @@ import (
 	"gotest.tools/v3/assert"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
@@ -135,6 +136,29 @@ func TestNamespaceHandlers(t *testing.T) {
 		return !cache.namespaceExists(testNS)
 	}, 10*time.Millisecond, 5*time.Second)
 	assert.NilError(t, err, "ns not removed from cache")
+}
+
+func TestNamespaceHandlerTombstone(t *testing.T) {
+	nsCache, err := NewNamespaceCache(nil)
+	assert.NilError(t, err)
+	handler := &namespaceUpdateHandler{cache: nsCache}
+	ns := &v1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-ns",
+			Annotations: map[string]string{constants.AnnotationEnableYuniKorn: constants.False},
+		},
+	}
+	handler.OnAdd(ns, false)
+	assert.Assert(t, nsCache.namespaceExists("test-ns"), "namespace not added")
+	assert.Equal(t, nsCache.enableYuniKorn("test-ns"), FALSE)
+
+	// a delete missed by the watch arrives as a tombstone
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "test-ns", Obj: ns})
+	assert.Assert(t, !nsCache.namespaceExists("test-ns"), "namespace not removed on tombstone delete")
+	assert.Equal(t, nsCache.enableYuniKorn("test-ns"), UNSET)
+
+	// a tombstone without a namespace is ignored
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "unknown", Obj: "not a namespace"})
 }
 
 func TestGetAnnotations(t *testing.T) {

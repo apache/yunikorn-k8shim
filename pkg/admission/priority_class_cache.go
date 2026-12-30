@@ -104,7 +104,7 @@ func (h *priorityClassUpdateHandler) OnDelete(obj any) {
 	case *schedulingv1.PriorityClass:
 		pc = t
 	case cache.DeletedFinalStateUnknown:
-		pc = utils.Convert2PriorityClass(obj)
+		pc = utils.Convert2PriorityClass(t.Obj)
 	default:
 		log.Log(log.Admission).Warn("unable to convert to PriorityClass")
 		return
