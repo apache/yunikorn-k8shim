@@ -149,6 +149,49 @@ func PodResizeRequests(pod *v1.Pod) (int64, int64) {
 	return total.Resources[siCommon.CPU].GetValue(), total.Resources[siCommon.Memory].GetValue()
 }
 
+// StalePodRequest detects a larger pod readback left over after a container
+// shrink on Kubernetes 1.36. Retain the old value until the kubelet has
+// observed the update and every container reports its allocated request.
+func StalePodRequest(pod *v1.Pod, name v1.ResourceName) bool {
+	if pod.Spec.Resources != nil || pod.Status.Resources == nil || pod.Status.Phase != v1.PodRunning ||
+		pod.Generation == 0 || pod.Status.ObservedGeneration != pod.Generation || pod.Status.Resize != "" {
+		return false
+	}
+	allocated, ok := pod.Status.AllocatedResources[name]
+	applied := pod.Status.Resources.Requests[name]
+	if !ok || applied.Cmp(allocated) <= 0 {
+		return false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if (condition.Type == v1.PodResizePending || condition.Type == v1.PodResizeInProgress) && condition.Status == v1.ConditionTrue {
+			return false
+		}
+	}
+	if len(pod.Spec.Containers) == 0 || len(pod.Status.ContainerStatuses) != len(pod.Spec.Containers) ||
+		len(pod.Status.InitContainerStatuses) != len(pod.Spec.InitContainers) {
+		return false
+	}
+	for _, statuses := range [][]v1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses} {
+		for i := range statuses {
+			status := &statuses[i]
+			if status.Resources == nil {
+				return false
+			}
+			current, hasCurrent := status.Resources.Requests[name]
+			request, hasRequest := status.AllocatedResources[name]
+			if !hasCurrent || !hasRequest || current.Cmp(request) != 0 {
+				return false
+			}
+		}
+	}
+	// An old allocation can still be reported by all containers together.
+	// The aggregate must corroborate the new pod allocation.
+	total := helpers.AggregateContainerRequests(pod, helpers.PodResourcesOptions{UseStatusResources: true})[name]
+	total = total.DeepCopy()
+	total.Add(pod.Spec.Overhead[name])
+	return total.Equal(allocated)
+}
+
 // applyPodResizeStatus accounts for the largest of the allocated, applied and
 // requested totals for each resizable resource. Ignore the requested size only
 // when the resize is infeasible. Deferred requests can still be granted.
@@ -199,6 +242,9 @@ func applyPodResizeStatus(pod *v1.Pod, total *si.Resource, statuses map[string]*
 		// Only GetPodResource has already checked the containers for this key.
 		if statuses != nil && !withClaims && !infeasible && !hasAllocation && !hasApplied && total.Resources[key] == nil {
 			continue
+		}
+		if hasAllocation && hasApplied && !infeasible && !withClaims && StalePodRequest(pod, name) {
+			current = reserved
 		}
 		reported := max(requestValue(name, reserved), requestValue(name, current))
 		// Avoid recomputing requests in steady state.

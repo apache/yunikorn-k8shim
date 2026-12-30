@@ -20,6 +20,7 @@ package external
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"go.uber.org/zap"
@@ -231,6 +232,21 @@ func (cache *SchedulerCache) updateNode(node *v1.Node) (*v1.Node, []*v1.Pod) {
 		log.Log(log.ShimCacheExternal).Debug("Updating node in cache", zap.String("nodeName", node.Name))
 		prevNode = nodeInfo.Node()
 		nodeInfo.SetNode(node)
+		// A kubelet upgrade can change admission for existing runtime-class pods
+		// without a corresponding pod update. Remove with the old cached cost.
+		if prevNode.Status.NodeInfo.KubeletVersion != node.Status.NodeInfo.KubeletVersion {
+			for _, info := range slices.Clone(nodeInfo.GetPods()) {
+				pod := info.GetPod()
+				if len(pod.Spec.Overhead) == 0 || !hasPodTotals(pod) {
+					continue
+				}
+				if err := nodeInfo.RemovePod(cache.klogger, pod); err != nil {
+					log.Log(log.ShimCacheExternal).Warn("Failed to refresh pod after kubelet change", zap.Error(err))
+					continue
+				}
+				nodeInfo.AddPodInfo(podInfoForNode(pod, node))
+			}
+		}
 	}
 
 	// affinity lists only depend on pod membership: adopted pods are handled by updatePod and
@@ -427,7 +443,7 @@ func (cache *SchedulerCache) updatePod(pod *v1.Pod) bool {
 			affinityBefore := len(nodeInfo.PodsWithAffinity)
 			antiAffinityBefore := len(nodeInfo.PodsWithRequiredAntiAffinity)
 			nonHostAntiAffinityBefore := len(nodeInfo.PodsWithRequiredNonHostScopedAntiAffinity)
-			nodeInfo.AddPodInfo(podInfoForNode(pod))
+			nodeInfo.AddPodInfo(podInfoForNode(pod, nodeInfo.Node()))
 			cache.assignedPods[key] = pod.Spec.NodeName
 			cache.invalidateAffinityLists(nodeInfo, affinityBefore, antiAffinityBefore, nonHostAntiAffinityBefore)
 			cache.updatePVCRefCounts(nodeInfo, false)

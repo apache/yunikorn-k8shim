@@ -1740,3 +1740,68 @@ func TestPodResizeReportsWithOverhead(t *testing.T) {
 	pod.Status.Resources.Requests = cpu("1050m")
 	check(pod, 1050)
 }
+
+func TestNodeRequestsAfterContainerResize(t *testing.T) {
+	predicates.EnableOptionalKubernetesFeatureGates()
+	requests := func(cpu, memory string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(cpu), v1.ResourceMemory: resource.MustParse(memory)}
+	}
+	for _, tc := range []struct {
+		version       string
+		cpu, memoryMi int64
+	}{
+		{"v1.36.4+k3s1", 260, 116},
+		{"v1.37.0+k3s1", 510, 132},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			cache := NewSchedulerCache(nil)
+			node := newTestNode(host1, "default", nodeUID1)
+			node.Status.NodeInfo.KubeletVersion = tc.version
+			cache.UpdateNode(node)
+
+			pod := newTestPod(podName1, podUID1)
+			pod.Spec.NodeName = host1
+			pod.Generation = 3
+			pod.Spec.Containers = []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: requests("10m", "100Mi")}}}
+			pod.Status = v1.PodStatus{
+				Phase: v1.PodRunning, ObservedGeneration: 3,
+				AllocatedResources: requests("10m", "100Mi"),
+				Resources:          &v1.ResourceRequirements{Requests: requests("10m", "200M")},
+				ContainerStatuses: []v1.ContainerStatus{{
+					Name: "app", AllocatedResources: requests("10m", "100Mi"),
+					Resources: &v1.ResourceRequirements{Requests: requests("10m", "100Mi")},
+				}},
+			}
+			assert.Assert(t, cache.UpdatePod(pod))
+			assert.Check(t, cache.GetNode(host1).Requested.Memory == 100<<20)
+			pod = pod.DeepCopy()
+			pod.Spec.Overhead = requests("250m", "16Mi")
+			pod.Status.AllocatedResources = requests("260m", "116Mi")
+			pod.Status.Resources.Requests = requests("260m", "116Mi")
+			before := pod.DeepCopy()
+			assert.Assert(t, cache.UpdatePod(pod))
+			assert.Equal(t, cache.GetNode(host1).Requested.MilliCPU, tc.cpu)
+			assert.Equal(t, cache.GetNode(host1).Requested.Memory, tc.memoryMi<<20)
+			assert.DeepEqual(t, pod, before)
+			// With an explicit pod CPU request both kubelets use the pod report.
+			budget := pod.DeepCopy()
+			budget.Spec.Resources = &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("10m")}}
+			assert.Assert(t, cache.UpdatePod(budget))
+			assert.Check(t, cache.GetNode(host1).Requested.MilliCPU == 510)
+			assert.Equal(t, cache.GetNode(host1).Requested.Memory, tc.memoryMi<<20)
+			assert.Assert(t, cache.UpdatePod(pod))
+			if tc.cpu == 260 {
+				upgraded := node.DeepCopy()
+				upgraded.Status.NodeInfo.KubeletVersion = "v1.37.0"
+				cache.UpdateNode(upgraded)
+				assert.Equal(t, cache.GetNode(host1).Requested.Memory, int64(132<<20))
+				assert.Check(t, cache.GetNode(host1).Requested.MilliCPU == 510)
+				cache.UpdateNode(node)
+				assert.Check(t, cache.GetNode(host1).Requested.MilliCPU == 260)
+			}
+			cache.RemovePod(pod)
+			assert.Equal(t, cache.GetNode(host1).Requested.MilliCPU, int64(0))
+			assert.Equal(t, cache.GetNode(host1).Requested.Memory, int64(0))
+		})
+	}
+}

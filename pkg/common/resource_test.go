@@ -623,6 +623,64 @@ func TestGetPodResourcesWithPodLevelRequests(t *testing.T) {
 	assert.Assert(t, !invalidOk, "invalid should not be present")
 }
 
+func TestContainerShrinkWithStalePodStatus(t *testing.T) {
+	requests := func(mem string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceMemory: resource.MustParse(mem)}
+	}
+	pod := &v1.Pod{
+		ObjectMeta: apis.ObjectMeta{Generation: 3},
+		Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: requests("100Mi")}}}},
+		Status: v1.PodStatus{
+			Phase: v1.PodRunning, ObservedGeneration: 3,
+			AllocatedResources: requests("100Mi"),
+			Resources:          &v1.ResourceRequirements{Requests: requests("200M")},
+			ContainerStatuses: []v1.ContainerStatus{{
+				Name: "app", AllocatedResources: requests("100Mi"),
+				Resources: &v1.ResourceRequirements{Requests: requests("100Mi")},
+			}},
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*v1.Pod)
+		want   int64
+	}{
+		{"settled", func(*v1.Pod) {}, 100 << 20},
+		{"older generation", func(p *v1.Pod) { p.Status.ObservedGeneration-- }, 200000000},
+		{"in progress", func(p *v1.Pod) {
+			p.Status.Conditions = []v1.PodCondition{{Type: v1.PodResizeInProgress, Status: v1.ConditionTrue}}
+		}, 200000000},
+		{"deferred", func(p *v1.Pod) {
+			p.Status.Conditions = []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferred}}
+		}, 200000000},
+		{"container still shrinking", func(p *v1.Pod) {
+			p.Status.ContainerStatuses[0].Resources.Requests = requests("200M")
+		}, 200000000},
+		{"previous allocation still in use", func(p *v1.Pod) {
+			p.Status.ContainerStatuses[0].Resources.Requests = requests("200M")
+			p.Status.ContainerStatuses[0].AllocatedResources = requests("200M")
+		}, 200000000},
+		{"no container report", func(p *v1.Pod) { p.Status.ContainerStatuses = nil }, 200000000},
+		{"missing memory", func(p *v1.Pod) {
+			p.Status.ContainerStatuses[0].Resources.Requests = v1.ResourceList{}
+			p.Status.ContainerStatuses[0].AllocatedResources = v1.ResourceList{}
+		}, 200000000},
+		{"explicit pod request", func(p *v1.Pod) {
+			p.Spec.Resources = &v1.ResourceRequirements{Requests: requests("100Mi")}
+		}, 200000000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pod.DeepCopy()
+			tc.change(p)
+			before := p.DeepCopy()
+			assert.Equal(t, GetPodResource(p).Resources[siCommon.Memory].GetValue(), tc.want)
+			_, memory := PodResizeRequests(p)
+			assert.Equal(t, memory, tc.want)
+			assert.DeepEqual(t, p, before)
+		})
+	}
+}
+
 func TestGetPodResourcePodLevelResize(t *testing.T) {
 	cpu := func(value string) v1.ResourceList {
 		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(value)}

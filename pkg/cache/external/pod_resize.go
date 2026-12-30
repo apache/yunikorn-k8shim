@@ -20,6 +20,7 @@ package external
 
 import (
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/util/feature"
 	helpers "k8s.io/component-helpers/resource"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -44,7 +45,7 @@ func (p *resizePodInfo) CalculateResource() fwk.PodResource {
 	return p.requests
 }
 
-func podInfoForNode(pod *v1.Pod) fwk.PodInfo {
+func podInfoForNode(pod *v1.Pod, node *v1.Node) fwk.PodInfo {
 	// Like NodeInfo.AddPod, keep the returned PodInfo for invalid affinity terms.
 	info, err := framework.NewPodInfo(pod)
 	if err != nil || (pod.Spec.Resources != nil && !feature.DefaultFeatureGate.Enabled(features.PodLevelResources)) {
@@ -56,6 +57,17 @@ func podInfoForNode(pod *v1.Pod) fwk.PodInfo {
 		requests := base.CalculateResource()
 		stock := requests.Resource
 		cpu, memory := common.PodResizeRequests(pod)
+		if len(pod.Spec.Overhead) != 0 && node != nil {
+			kubelet, err := version.ParseGeneric(node.Status.NodeInfo.KubeletVersion)
+			if err == nil {
+				if useKubeletOverhead(pod, kubelet, v1.ResourceCPU) {
+					cpu = max(cpu, stock.GetMilliCPU())
+				}
+				if useKubeletOverhead(pod, kubelet, v1.ResourceMemory) {
+					memory = max(memory, stock.GetMemory())
+				}
+			}
+		}
 		if cpu == stock.GetMilliCPU() && memory == stock.GetMemory() {
 			return base
 		}
@@ -71,6 +83,24 @@ func podInfoForNode(pod *v1.Pod) fwk.PodInfo {
 	return base
 }
 
+// Kubelet admission adds overhead to the pod status total even when the
+// total already includes it (kubernetes/kubernetes#143257). In 1.36 this
+// applies to resources with a pod budget, and in 1.37 to container-only
+// requests as well. Keep this fit constraint separate from queue usage.
+func useKubeletOverhead(pod *v1.Pod, kubelet *version.Version, name v1.ResourceName) bool {
+	if _, ok := pod.Spec.Overhead[name]; !ok {
+		return false
+	}
+	if kubelet.AtLeast(version.MajorMinor(1, 37)) {
+		return true
+	}
+	if pod.Spec.Resources == nil {
+		return false
+	}
+	_, hasBudget := pod.Spec.Resources.Requests[name]
+	return hasBudget
+}
+
 func requiresPodAccounting(pod *v1.Pod) bool {
 	if !hasPodTotals(pod) {
 		// The framework drops unreported containers on rejection.
@@ -79,7 +109,8 @@ func requiresPodAccounting(pod *v1.Pod) bool {
 	// A pod report may already include runtime overhead. A missing report
 	// can also cause the framework to ignore the other report.
 	partial := pod.Status.Resources == nil || pod.Status.Resources.Requests == nil || pod.Status.AllocatedResources == nil
-	return (partial || len(pod.Spec.Overhead) != 0) && feature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling)
+	return feature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling) &&
+		(partial || len(pod.Spec.Overhead) != 0 || common.StalePodRequest(pod, v1.ResourceCPU) || common.StalePodRequest(pod, v1.ResourceMemory))
 }
 
 func mixedPodInfo(pod *v1.Pod, info fwk.PodInfo) fwk.PodInfo {
