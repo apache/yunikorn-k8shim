@@ -48,7 +48,7 @@ import (
 // retryBackoff controls the retry schedule for binding the pod to a node, and the delays after volume failures.
 // Declared as a package variable so tests can shorten it.
 var retryBackoff = wait.Backoff{
-	Steps:    8, // total time is 1 + 2 + 4 + 8 + 16 + 30 + 30 + 30 = 121 seconds
+	Steps:    8, // retry.OnError stops when a delay passes Cap: a bind is tried 5 times in 31 seconds
 	Duration: time.Second,
 	Factor:   2,
 	Cap:      30 * time.Second,
