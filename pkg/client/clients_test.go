@@ -20,6 +20,9 @@ package client
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -154,16 +157,36 @@ func newClientsForServer(t *testing.T, minor string) (*Clients, *fake.Clientset)
 }
 
 func TestNewAPIFactoryWithoutServerVersion(t *testing.T) {
+	_, err := newAPIFactoryFor(t, "http://127.0.0.1:1")
+	assert.ErrorContains(t, err, "failed to read the server version")
+}
+
+// TestNewAPIFactoryReadsServerVersion verifies that the version is read before the factory is returned.
+func TestNewAPIFactoryReadsServerVersion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"major":"1","minor":"37"}`)
+	}))
+	defer server.Close()
+
+	factory, err := newAPIFactoryFor(t, server.URL)
+	assert.NilError(t, err)
+	parsed := factory.GetAPIs().serverVersion.Load()
+	assert.Assert(t, parsed != nil && parsed.String() == "1.37")
+}
+
+// newAPIFactoryFor returns a factory for the API server at serverURL.
+func newAPIFactoryFor(t *testing.T, serverURL string) (*APIFactory, error) {
+	t.Helper()
 	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
-	assert.NilError(t, os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+	assert.NilError(t, os.WriteFile(kubeconfig, fmt.Appendf(nil, `apiVersion: v1
 kind: Config
-clusters: [{name: c, cluster: {server: "http://127.0.0.1:1"}}]
+clusters: [{name: c, cluster: {server: %q}}]
 contexts: [{name: c, context: {cluster: c, user: u}}]
 current-context: c
 users: [{name: u, user: {}}]
-`), 0o600))
+`, serverURL), 0o600))
 	// inside a pod the in-cluster config would win over the kubeconfig
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
-	_, err := NewAPIFactory(nil, &conf.SchedulerConf{KubeConfig: kubeconfig}, false)
-	assert.ErrorContains(t, err, "failed to read the server version")
+	return NewAPIFactory(nil, &conf.SchedulerConf{KubeConfig: kubeconfig}, false)
 }
