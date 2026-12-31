@@ -3175,6 +3175,8 @@ func TestPrepareReserve(t *testing.T) {
 		{name: "node not in prefilter result", result: &fwk.PreFilterResult{NodeNames: sets.New("node-2")}, calls: []string{"PreFilter volume"}, wantErr: true},
 		{name: "filter fails", filter: fwk.NewStatus(fwk.Unschedulable, "volume node affinity conflict"), calls: []string{"PreFilter volume", "Filter volume node-1"},
 			wantErr: true, failed: "volume"},
+		{name: "filter error", filter: fwk.NewStatus(fwk.Error, "no pv lister"), calls: []string{"PreFilter volume", "Filter volume node-1"},
+			wantErr: true, failed: "volume"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
