@@ -3861,6 +3861,62 @@ func addClaimPod(context *Context, uid string) *v1.Pod {
 	return pod
 }
 
+func TestHasClaimToDeallocate(t *testing.T) {
+	reservedBy := map[string]types.UID{"own": uid1, "shared": uid2}
+	context := newDRAContextWithClaims(t, nil, func(c *apiresourcev1.ResourceClaim) {
+		if c.Name == "unallocated" {
+			return
+		}
+		c.Status.Allocation = allocatedOn(Host1)
+		if uid, ok := reservedBy[c.Name]; ok {
+			c.Status.ReservedFor = []apiresourcev1.ResourceClaimConsumerReference{{Resource: "pods", Name: "consumer", UID: uid}}
+		}
+	}, "allocated", "own", "shared", "unallocated")
+	err := utils.WaitForCondition(func() bool {
+		claims, listErr := context.draManager.ResourceClaims().List()
+		return listErr == nil && len(claims) == 4
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "claims not synced")
+
+	byName := func(name string) v1.PodResourceClaim {
+		return v1.PodResourceClaim{Name: "gpu", ResourceClaimName: &name}
+	}
+	canDeallocate := func(ref v1.PodResourceClaim) bool {
+		pod := newDRATestPod("dra-pod", uid1)
+		pod.Namespace = "default"
+		pod.Spec.ResourceClaims = []v1.PodResourceClaim{ref}
+		return context.hasClaimToDeallocate(pod)
+	}
+	assert.Assert(t, canDeallocate(byName("allocated")))
+	assert.Assert(t, canDeallocate(byName("own")), "only this pod reserves the claim")
+	assert.Assert(t, !canDeallocate(byName("shared")), "another pod reserves the claim")
+	assert.Assert(t, !canDeallocate(byName("unallocated")), "there is nothing to free")
+	assert.Assert(t, !canDeallocate(byName("no-such-claim")))
+	assert.Assert(t, !canDeallocate(v1.PodResourceClaim{Name: "gpu", ResourceClaimTemplateName: new("template")}),
+		"the claim is not created yet")
+
+	context.draManager = nil
+	assert.Assert(t, !canDeallocate(byName("allocated")), "DRA is off")
+}
+
+func TestUnreserveClaimPodWithoutDRA(t *testing.T) {
+	context := initContextForTest()
+	context.draManager = nil
+	claim := &apiresourcev1.ResourceClaim{ObjectMeta: apis.ObjectMeta{Name: "claim-1", Namespace: "default"}}
+	kube := context.apiProvider.GetAPIs().KubeClient.GetClientSet()
+	_, err := kube.ResourceV1().ResourceClaims("default").Create(t.Context(), claim, apis.CreateOptions{})
+	assert.NilError(t, err)
+	pod := addClaimPod(context, uid1)
+
+	// a panic in the goroutine that reads the claims again fails the test
+	context.unreserve(pod, framework.NewCycleState(), Host1)
+	err = utils.WaitForCondition(func() bool {
+		_, updating := context.claimUpdates.Load(pod.UID)
+		return !updating
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "the claims were not read again")
+}
+
 // newDRAContextForTest returns a context whose DRA plugin sees one device on Host1 and the claims, one named "claim" if none are given.
 func newDRAContextForTest(t *testing.T, bindingConditions []string, claims ...string) *Context {
 	return newDRAContextWithClaims(t, bindingConditions, func(*apiresourcev1.ResourceClaim) {}, claims...)

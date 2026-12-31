@@ -2846,6 +2846,9 @@ func TestFilter(t *testing.T) {
 				pluginErr := p.Filter(tc.pod, nodeInfo, cycleState, allocate)
 				_, failedToRun := errors.AsType[*FilterError](pluginErr)
 				assert.Equal(t, failedToRun, tc.name == "error", "only a Filter that failed to run is a FilterError")
+				if failedToRun {
+					assert.ErrorContains(t, pluginErr, "mock-filter-plugin")
+				}
 				if tc.errorExpected != nil {
 					assert.Assert(t, pluginErr != nil, "error should not be nil")
 				} else {
