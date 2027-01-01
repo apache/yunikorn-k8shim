@@ -225,21 +225,33 @@ func (ctx *Context) updateNode(_, obj any) {
 }
 
 func (ctx *Context) updateNodeInternal(node *v1.Node, register bool) {
-	// update scheduler cache
-	if prevNode, adoptedPods := ctx.schedulerCache.UpdateNode(node); prevNode == nil {
-		// newly added node
-
-		// if requested, register this node with the scheduler core. this is optional to allow for bulk registration
-		// during scheduler initialization.
-		if register {
-			if err := ctx.registerNode(node); err != nil {
+	var prevNode *v1.Node
+	var adoptedPods []*v1.Pod
+	if register {
+		// registerNode drops the context lock. Binds that finish while we wait
+		// must be restored along with the original orphans before enabling the node.
+		var info *framework.NodeInfo
+		prevNode, info = ctx.schedulerCache.StartNodeRegistration(node)
+		if prevNode == nil {
+			err := ctx.registerNode(node)
+			adoptedPods = ctx.schedulerCache.FinishNodeRegistration(info)
+			if ctx.schedulerCache.GetNode(node.Name) != info {
+				// The node was removed or replaced while registration was in progress.
+				return
+			}
+			if err != nil {
 				// remove from secondary cache and return
 				log.Log(log.ShimContext).Error("node registration failed", zap.Error(err))
 				ctx.schedulerCache.RemoveNode(node)
 				return
 			}
 		}
+	} else {
+		// Nodes are already registered during scheduler initialization.
+		prevNode, adoptedPods = ctx.schedulerCache.UpdateNode(node)
+	}
 
+	if prevNode == nil {
 		// iterate newly adopted pods and register them with the scheduler
 		for _, pod := range adoptedPods {
 			log.Log(log.ShimContext).Info("Adopting previously orphaned pod",
@@ -249,8 +261,9 @@ func (ctx *Context) updateNodeInternal(node *v1.Node, register bool) {
 			applicationID := utils.GetApplicationIDFromPod(pod)
 			if applicationID == "" {
 				ctx.updateForeignPod(nil, pod)
-			} else {
-				ctx.adoptYuniKornPod(applicationID, pod)
+			} else if current := ctx.schedulerCache.GetPod(string(pod.UID)); current != nil && current.Spec.NodeName == node.Name {
+				// The pod may have changed while registration was in progress.
+				ctx.adoptYuniKornPod(applicationID, current)
 			}
 		}
 
@@ -385,8 +398,8 @@ func (ctx *Context) updateYuniKornPod(appID string, oldPod, pod *v1.Pod) {
 	taskID := string(pod.UID)
 	app := ctx.getApplication(appID)
 	if app != nil {
-		if task := app.GetTask(taskID); task != nil {
-			task.SetTaskPod(pod)
+		if task := app.GetTask(taskID); task != nil && !task.setTaskPod(pod, ctx.canReportAllocation(pod)) {
+			return
 		}
 	}
 
@@ -415,6 +428,14 @@ func (ctx *Context) updateYuniKornPod(appID string, oldPod, pod *v1.Pod) {
 		// pod was accepted; ensure the application and task objects have been created
 		ctx.ensureAppAndTaskCreated(pod, app)
 	}
+}
+
+// A resize while the node is unavailable is reported on adoption instead.
+func (ctx *Context) canReportAllocation(pod *v1.Pod) bool {
+	if !utils.IsAssignedPod(pod) {
+		return true
+	}
+	return ctx.schedulerCache.IsNodeRegistered(pod.Spec.NodeName)
 }
 
 func (ctx *Context) ensureAppAndTaskCreated(pod *v1.Pod, app *Application) {
@@ -448,6 +469,21 @@ func (ctx *Context) ensureAppAndTaskCreated(pod *v1.Pod, app *Application) {
 			Metadata: taskMeta,
 		})
 	}
+}
+
+// restoreLateBinding handles a successful bind that outlived the node it was
+// assumed on. A later node replacement will adopt the pod itself.
+func (ctx *Context) restoreLateBinding(task *Task, node string, info *framework.NodeInfo) {
+	ctx.lock.Lock()
+	defer ctx.lock.Unlock()
+	if ctx.schedulerCache.GetNode(node) != info {
+		return
+	}
+	pod := ctx.schedulerCache.GetPod(task.taskID)
+	if pod == nil || pod.Spec.NodeName != node {
+		return
+	}
+	ctx.adoptYuniKornPod(task.applicationID, pod)
 }
 
 // adoptYuniKornPod processes a YuniKorn pod adopted by a newly added node. The core removes the allocation of the
@@ -1066,6 +1102,11 @@ func (ctx *Context) AssumePod(name, node string) error {
 	ctx.lock.Lock()
 	defer ctx.lock.Unlock()
 	if pod := ctx.schedulerCache.GetPod(name); pod != nil {
+		// A recovered pod is already bound. Assuming it again would turn a
+		// real assignment into a provisional one on the next node removal.
+		if pod.Spec.NodeName == node && !ctx.schedulerCache.IsAssumedPod(name) {
+			return nil
+		}
 		// when add assumed pod, we make a copy of the pod to avoid
 		// modifying its original reference. otherwise, it may have
 		// race when some other go-routines accessing it in parallel.

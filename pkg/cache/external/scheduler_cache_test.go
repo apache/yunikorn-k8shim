@@ -1590,6 +1590,28 @@ func TestRemoveNodeWithAssumedPod(t *testing.T) {
 	assert.Check(t, len(cache.GetNodesInfoPodsWithRequiredNonHostScopedAntiAffinity()) == 0, "wrong pod count after add of pod1")
 }
 
+func TestFinishBindingOnReplacementNode(t *testing.T) {
+	cache := NewSchedulerCache(client.NewMockedAPIProvider(false).GetAPIs())
+	// Removing the original node reverted both pending assignments.
+	cache.UpdatePod(newTestPod(podName1, podUID1))
+	cache.UpdatePod(newTestPod(podName2, podUID2))
+
+	// A bind confirmed during registration must be adopted exactly once.
+	_, info := cache.StartNodeRegistration(newTestNode(host1, "default", nodeUID2))
+	assert.Assert(t, !cache.IsNodeRegistered(host1))
+	assert.Assert(t, cache.FinishBinding(podUID1, host1) == nil)
+	assert.Assert(t, cache.FinishBinding(podUID1, host1) == nil)
+	adopted := cache.FinishNodeRegistration(info)
+	assert.Assert(t, cache.IsNodeRegistered(host1))
+	assert.Equal(t, len(adopted), 1)
+	assert.Equal(t, string(adopted[0].UID), podUID1)
+
+	// A later bind needs immediate restoration on this specific replacement.
+	assert.Assert(t, cache.FinishBinding(podUID2, host1) == info)
+	assert.Assert(t, cache.FinishBinding(podUID2, host1) == nil)
+	assert.Assert(t, cache.FinishBinding(podUID3, host1) == nil)
+}
+
 // this test verifies that a pod which the cluster reports as assigned to a node is orphaned when
 // that node is removed and is adopted again when the node comes back: that assignment is real
 func TestRemoveNodeWithBoundPod(t *testing.T) {

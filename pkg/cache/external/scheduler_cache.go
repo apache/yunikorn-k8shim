@@ -56,6 +56,9 @@ type SchedulerCache struct {
 	clients        *client.Clients // client APIs
 	klogger        klog.Logger
 
+	// Pending adoptions belong to a specific node instance, even when names are reused.
+	registeringNodes map[*framework.NodeInfo][]*v1.Pod
+
 	// cached data, re-calculated on demand from nodesMap. The predicate shared lister populates
 	// these while holding the read lock, so they are published atomically: concurrent predicate
 	// checks would otherwise write the same field at the same time.
@@ -78,6 +81,8 @@ func NewSchedulerCache(clients *client.Clients) *SchedulerCache {
 		podVolumes:     make(map[string]*volumebinding.PodVolumes),
 		clients:        clients,
 		klogger:        klog.NewKlogr(),
+
+		registeringNodes: make(map[*framework.NodeInfo][]*v1.Pod),
 	}
 	return cache
 }
@@ -202,12 +207,43 @@ func (cache *SchedulerCache) GetNode(name string) *framework.NodeInfo {
 func (cache *SchedulerCache) UpdateNode(node *v1.Node) (*v1.Node, []*v1.Pod) {
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
-	cache.dumpState("UpdateNode.Pre")
-	defer cache.dumpState("UpdateNode.Post")
 	return cache.updateNode(node)
 }
 
+// StartNodeRegistration publishes a new node and its pending adoptions together.
+// Existing nodes keep their registration state.
+func (cache *SchedulerCache) StartNodeRegistration(node *v1.Node) (*v1.Node, *framework.NodeInfo) {
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+	previous, adopted := cache.updateNode(node)
+	info := cache.nodesMap[node.Name]
+	if previous == nil {
+		cache.registeringNodes[info] = adopted
+	}
+	return previous, info
+}
+
+// FinishNodeRegistration returns all pods adopted during this registration,
+// including binds completed while waiting for the core to accept the node.
+func (cache *SchedulerCache) FinishNodeRegistration(info *framework.NodeInfo) []*v1.Pod {
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+	pods := cache.registeringNodes[info]
+	delete(cache.registeringNodes, info)
+	return pods
+}
+
+func (cache *SchedulerCache) IsNodeRegistered(name string) bool {
+	cache.lock.RLock()
+	defer cache.lock.RUnlock()
+	info := cache.nodesMap[name]
+	_, registering := cache.registeringNodes[info]
+	return info != nil && !registering
+}
+
 func (cache *SchedulerCache) updateNode(node *v1.Node) (*v1.Node, []*v1.Pod) {
+	cache.dumpState("UpdateNode.Pre")
+	defer cache.dumpState("UpdateNode.Post")
 	var prevNode *v1.Node
 	adopted := make([]*v1.Pod, 0)
 
@@ -367,6 +403,15 @@ func (cache *SchedulerCache) UpdatePod(newPod *v1.Pod) bool {
 	defer cache.lock.Unlock()
 	cache.dumpState("UpdatePod.Pre")
 	defer cache.dumpState("UpdatePod.Post")
+	// Bind may finish after the task accepted an older, unassigned update.
+	// Preserve the cached assignment for the same UID. Explicit rollbacks
+	// use updatePod directly and must still clear it.
+	if !utils.IsAssignedPod(newPod) {
+		if current := cache.podsMap[string(newPod.UID)]; current != nil && utils.IsAssignedPod(current) {
+			newPod = newPod.DeepCopy()
+			newPod.Spec.NodeName = current.Spec.NodeName
+		}
+	}
 	return cache.updatePod(newPod)
 }
 
@@ -394,14 +439,6 @@ func (cache *SchedulerCache) updatePod(pod *v1.Pod) bool {
 				}
 				cache.updatePVCRefCounts(nodeInfo, false)
 				cache.invalidateAffinityLists(nodeInfo, affinityBefore, antiAffinityBefore, nonHostAntiAffinityBefore)
-			}
-			if pod.Spec.NodeName == "" && cache.isAssumedPod(key) {
-				// new pod wasn't assigned to a node, but the pod is assumed on one, so use the
-				// existing assignment until the result of the bind shows up. Only assumed pods
-				// keep their assignment: a forgotten pod must not have it resurrected here.
-				// Copy before updating, the pod passed in can be owned by the informer cache.
-				pod = pod.DeepCopy()
-				pod.Spec.NodeName = nodeName
 			}
 		}
 		delete(cache.assignedPods, key)
@@ -526,6 +563,35 @@ func (cache *SchedulerCache) assumePod(pod *v1.Pod, allBound bool) {
 	cache.assumedPods[key] = allBound
 }
 
+// FinishBinding confirms a successful bind without waiting for the next pod update.
+// If the node was removed during the bind, the assumption has already been reverted.
+// Cache it as an orphan if the node is gone. Only return a replacement
+// that has already finished registration and needs immediate restoration.
+func (cache *SchedulerCache) FinishBinding(key, node string) *framework.NodeInfo {
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+
+	pod := cache.podsMap[key]
+	if pod == nil {
+		return nil
+	}
+	if pod.Spec.NodeName == node {
+		delete(cache.assumedPods, key)
+	} else if !utils.IsAssignedPod(pod) {
+		bound := pod.DeepCopy()
+		bound.Spec.NodeName = node
+		cache.updatePod(bound)
+		info := cache.nodesMap[node]
+		if pending, registering := cache.registeringNodes[info]; registering {
+			// Record the bind before registration can drain the adoption list.
+			cache.registeringNodes[info] = append(pending, bound)
+			return nil
+		}
+		return info
+	}
+	return nil
+}
+
 func (cache *SchedulerCache) ForgetPod(pod *v1.Pod) {
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
@@ -542,22 +608,17 @@ func (cache *SchedulerCache) forgetPod(pod *v1.Pod) {
 		zap.String("podName", pod.Name),
 		zap.String("podKey", key))
 
-	// a pod that is no longer assumed has been bound already: its assignment is real and is kept
-	revert := cache.isAssumedPod(key) && pod.Spec.NodeName != ""
-
-	// remove the assumed state first: updatePod preserves the assignment of an assumed pod
-	delete(cache.assumedPods, key)
-
-	if revert {
-		// the pod was never bound to the node it was assumed on, revert the assignment.
-		// Copy before updating, the pod passed in can be shared with the caller.
-		unassigned := pod.DeepCopy()
-		unassigned.Spec.NodeName = ""
-		pod = unassigned
+	// A bind can finish between looking up the pod and forgetting it.
+	// Only roll back a live assumption, using the current cached pod.
+	if !cache.isAssumedPod(key) {
+		return
 	}
-
-	// update the pod in cache
-	cache.updatePod(pod)
+	delete(cache.assumedPods, key)
+	if current := cache.podsMap[key]; current != nil && utils.IsAssignedPod(current) {
+		unassigned := current.DeepCopy()
+		unassigned.Spec.NodeName = ""
+		cache.updatePod(unassigned)
+	}
 }
 
 // Implement k8s.io/client-go/listers/core/v1#PodLister interface

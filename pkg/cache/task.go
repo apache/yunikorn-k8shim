@@ -69,6 +69,7 @@ type Task struct {
 	// mutable resources, require locking
 	allocationKey   string
 	nodeName        string
+	restorePending  bool // a late bind awaits restoration on the replacement node
 	taskGroupName   string
 	terminationType string
 	schedulingState TaskSchedulingState
@@ -353,6 +354,7 @@ func (task *Task) restoreAllocation() {
 	if state != TaskStates().Allocated && state != TaskStates().Bound {
 		return
 	}
+	task.restorePending = false
 	log.Log(log.ShimCacheTask).Info("restoring allocation of adopted pod",
 		zap.String("appID", task.applicationID),
 		zap.String("taskID", task.taskID),
@@ -461,6 +463,8 @@ func (task *Task) postTaskAllocated() {
 				fmt.Sprintf("Failed to bind %s to node %s, it will be retried", alias, nodeName))
 			return
 		}
+		restore := task.context.schedulerCache.FinishBinding(task.taskID, nodeName)
+		task.restorePending = restore != nil
 		// post a message to indicate the pod gets its allocation
 		events.GetRecorder().Eventf(pod.DeepCopy(),
 			nil, v1.EventTypeNormal, "Scheduled", "Scheduled",
@@ -469,8 +473,12 @@ func (task *Task) postTaskAllocated() {
 
 		task.schedulingState = TaskSchedAllocated
 
-		dispatcher.Dispatch(NewBindTaskEvent(task.applicationID, task.taskID))
 		task.lock.Unlock()
+		// Never take the context lock while holding the task lock.
+		if restore != nil {
+			task.context.restoreLateBinding(task, nodeName, restore)
+		}
+		dispatcher.Dispatch(NewBindTaskEvent(task.applicationID, task.taskID))
 		events.GetRecorder().Eventf(pod.DeepCopy(), nil,
 			v1.EventTypeNormal, "PodBindSuccessful", "PodBindSuccessful",
 			"Pod %s is successfully bound to node %s", alias, nodeName)
@@ -845,9 +853,18 @@ func (task *Task) rescheduleOnBindFailure(allocationKey, nodeID string, cycleSta
 }
 
 func (task *Task) SetTaskPod(pod *v1.Pod) {
+	task.setTaskPod(pod, true)
+}
+
+// setTaskPod returns false for a stale update queued before binding succeeded.
+func (task *Task) setTaskPod(pod *v1.Pod, report bool) bool {
 	task.lock.Lock()
 	defer task.lock.Unlock()
 
+	if !utils.IsAssignedPod(pod) && !utils.IsPodTerminated(pod) &&
+		(task.schedulingState == TaskSchedAllocated || task.GetTaskState() == TaskStates().Bound) {
+		return false
+	}
 	task.pod = pod
 	oldResource := task.resource
 	newResource := common.GetPodResource(pod)
@@ -855,7 +872,10 @@ func (task *Task) SetTaskPod(pod *v1.Pod) {
 		// pod resources have changed
 		task.resource = newResource
 
-		// update allocation in core
-		task.updateAllocation()
+		// Adoption will report the latest resources once the node is registered.
+		if report && !task.restorePending {
+			task.updateAllocation()
+		}
 	}
+	return true
 }
