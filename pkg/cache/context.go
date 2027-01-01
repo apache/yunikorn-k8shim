@@ -242,6 +242,10 @@ func (ctx *Context) updateNodeInternal(node *v1.Node, register bool) {
 
 		// iterate newly adopted pods and register them with the scheduler
 		for _, pod := range adoptedPods {
+			// registration released the lock: skip a pod removed meanwhile, use the latest copy otherwise
+			if pod = ctx.schedulerCache.GetPod(string(pod.UID)); pod == nil {
+				continue
+			}
 			log.Log(log.ShimContext).Info("Adopting previously orphaned pod",
 				zap.String("namespace", pod.Namespace),
 				zap.String("podName", pod.Name),
