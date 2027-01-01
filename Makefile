@@ -356,9 +356,10 @@ endif
 	@echo "  all OK"
 
 # Check licenses of go dependencies
+# go-licenses v2 does not recognise the header-only LICENSE of gotest.tools
 go-license-check: $(GO_LICENSES_BIN)
 	@echo "Checking third-party licenses"
-	@"$(GO_LICENSES_BIN)" check ./pkg/... ./test/... --include_tests --disallowed_types=forbidden,permissive,reciprocal,restricted,unknown
+	@"$(GO_LICENSES_BIN)" check ./pkg/... ./test/... --include_tests --disallowed_types=forbidden,permissive,reciprocal,restricted,unknown --ignore gotest.tools/v3
 	@echo "License checks OK"
 
 # Generate third-party dependency licenses
