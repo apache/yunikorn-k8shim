@@ -26,6 +26,8 @@ import (
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
 	schedv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/version"
+	fakediscovery "k8s.io/client-go/discovery/fake"
 	"k8s.io/client-go/informers"
 	resourceV1 "k8s.io/client-go/informers/resource/v1"
 	k8fake "k8s.io/client-go/kubernetes/fake"
@@ -210,6 +212,14 @@ func (m *MockedAPIProvider) GetNodeListerMock() *test.NodeListerMock {
 		return nil
 	}
 	return nil
+}
+
+// SetServerVersion turns off the test mode, so that IsFeatureEnabled checks the features of this server version.
+func (m *MockedAPIProvider) SetServerVersion(major, minor string) {
+	m.clients.testMode = false
+	if d, ok := m.clients.KubeClient.GetClientSet().Discovery().(*fakediscovery.FakeDiscovery); ok {
+		d.FakedServerVersion = &version.Info{Major: major, Minor: minor}
+	}
 }
 
 func (m *MockedAPIProvider) GetAPIs() *Clients {

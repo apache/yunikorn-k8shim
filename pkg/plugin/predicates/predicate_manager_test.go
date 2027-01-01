@@ -21,6 +21,7 @@ package predicates
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -41,6 +42,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/interpodaffinity"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeaffinity"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodename"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeports"
@@ -473,6 +475,37 @@ func TestPreemptionFilter_PreFilterExtensions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNewPredicateManagerDRA verifies that DynamicResources runs only if the handle has a DRA manager.
+func TestNewPredicateManagerDRA(t *testing.T) {
+	config, err := DefaultConfig()
+	assert.NilError(t, err)
+	csiManager := test.NewCSIManagerMock(client.NewMockedAPIProvider(false).GetAPIs().CSINodeInformer.Lister())
+	for _, tt := range []struct {
+		name       string
+		draManager fwk.SharedDRAManager
+		wantDRA    bool
+	}{
+		{"with a DRA manager", support.SharedDRAManager(), true},
+		{"without a DRA manager", nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// the DRA plugin adds a pod indexer, so each case needs its own informer factory
+			clientSet := support.ClientSet()
+			handle := support.NewFrameworkHandle(support.Lister(), support.InformerFactory(clientSet), clientSet, csiManager, tt.draManager)
+			p, ok := NewPredicateManager(handle, plugins.NewInTreeRegistry(), config).(*predicateManagerImpl)
+			assert.Assert(t, ok)
+			assert.Assert(t, hasPlugin(*p.allocationFilters, names.NodeResourcesFit))
+			assert.Equal(t, hasPlugin(*p.allocationFilters, names.DynamicResources), tt.wantDRA)
+			assert.Equal(t, hasPlugin(*p.reservePlugins, names.DynamicResources), tt.wantDRA)
+			assert.Equal(t, hasPlugin(*p.preBindPlugins, names.DynamicResources), tt.wantDRA)
+		})
+	}
+}
+
+func hasPlugin[T fwk.Plugin](plugins []T, name string) bool {
+	return slices.ContainsFunc(plugins, func(pl T) bool { return pl.Name() == name })
 }
 
 func TestPodFitsHost(t *testing.T) {

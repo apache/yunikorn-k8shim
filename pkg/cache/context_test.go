@@ -3457,6 +3457,22 @@ func TestNewContextDisablesDRADeviceBindingConditions(t *testing.T) {
 	}
 }
 
+func TestNewContextWithoutDRA(t *testing.T) {
+	apiProvider := client.NewMockedAPIProvider(false)
+	apiProvider.SetServerVersion("1", "33")
+	context := NewContext(apiProvider)
+	node := nodeForTest(Host1, "10G", "10")
+	node.Status.Allocatable[v1.ResourcePods] = resource.MustParse("10")
+	context.schedulerCache.UpdateNode(node)
+	pod := newPodHelper("pod", Default, uid1, "", appID1, v1.PodPending)
+	pod.Spec.Containers = []v1.Container{{Resources: v1.ResourceRequirements{
+		Requests: v1.ResourceList{"example.com/foo": resource.MustParse("1")},
+	}}}
+	context.schedulerCache.UpdatePod(pod)
+	assert.Assert(t, context.PreFilter(uid1, true).Success)
+	assert.ErrorContains(t, context.IsPodFitNode(uid1, Host1, true), "Insufficient example.com/foo")
+}
+
 // newDRAContextForTest returns a context whose DRA plugin sees one device on Host1 and the claims, one named "claim" if none are given.
 func newDRAContextForTest(t *testing.T, bindingConditions []string, claims ...string) *Context {
 	device := apiresourcev1.Device{Name: "gpu-0", BindingConditions: bindingConditions}

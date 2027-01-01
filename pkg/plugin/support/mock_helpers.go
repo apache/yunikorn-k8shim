@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/klog/v2"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
 	"k8s.io/kubernetes/pkg/scheduler/util/assumecache"
@@ -46,7 +47,7 @@ func Lister() *test.SharedListerMock {
 	return test.NewSharedListerMock()
 }
 
-func SharedDRAManager() *dynamicresources.DefaultDRAManager {
+func SharedDRAManager() fwk.SharedDRAManager {
 	if feature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation) {
 		resourceClaimInformer := InformerFactory(ClientSet()).Resource().V1().ResourceClaims().Informer()
 		resourceClaimCache := assumecache.NewAssumeCache(klog.NewKlogr(), resourceClaimInformer, "ResourceClaim", "", nil)
