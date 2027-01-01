@@ -19,10 +19,12 @@
 package predicates
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
@@ -42,6 +44,8 @@ import (
 	fwruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 
+	"github.com/apache/yunikorn-k8shim/pkg/common/events"
+	"github.com/apache/yunikorn-k8shim/pkg/locking"
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
@@ -54,6 +58,9 @@ type PredicateManager interface {
 	// PreemptionPredicates checks if a pod can be scheduled on the node by preempting victims.
 	// Returns the victim index that allows the pod to fit, or -1 if none.
 	PreemptionFilter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, victims []*v1.Pod, startIndex int) (index int, filterErrors map[string]int32)
+	// ReportFilterError takes the last and the new cycle state of a pod. The first Filter error of a cycle state goes
+	// in the pod events at the second call after it, unless the pod fits a node in between.
+	ReportFilterError(pod *v1.Pod, last, next *framework.CycleState)
 	// Reserve Binding cycle - Reserve the node
 	Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error
 	// PreBind Binding cycle - PreBind the node
@@ -107,6 +114,7 @@ func (p *predicateManagerImpl) PreemptionFilter(pod *v1.Pod, node *framework.Nod
 		}
 		status := p.runFilterPlugins(ctx, *p.allocationFilters, stateCopy, pod, preemptingNode)
 		if status.IsSuccess() {
+			markFits(stateCopy)
 			return i, nil
 		} else {
 			pluginErrors[status.Message()]++
@@ -199,6 +207,7 @@ func (p *predicateManagerImpl) removePod(ctx context.Context, node fwk.NodeInfo,
 func (p *predicateManagerImpl) PreFilter(pod *v1.Pod, allocate bool) (map[string]*si.Empty, *framework.CycleState, error) {
 	ctx := context.Background()
 	cycleState := framework.NewCycleState()
+	cycleState.Write(pluginErrorKey, &pluginErrorState{})
 
 	var status *fwk.Status
 	var feasibleNodes map[string]*si.Empty
@@ -239,6 +248,7 @@ func (p *predicateManagerImpl) runPreFilterPlugins(ctx context.Context, cycleSta
 				zap.String("pluginName", plugin),
 				zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
 				zap.Error(err))
+			recordPluginError(pod, fmt.Sprintf("running PreFilter plugin %q: %s", plugin, status.Message()))
 			return fwk.AsStatus(fmt.Errorf("PreFilter plugin %q failed", plugin)), map[string]*si.Empty{}
 		}
 		mergedPreFilterResults = mergedPreFilterResults.Merge(nodes)
@@ -266,7 +276,19 @@ func (p *predicateManagerImpl) Filter(pod *v1.Pod, node *framework.NodeInfo, cyc
 	if !status.IsSuccess() {
 		return errors.New(status.Message())
 	}
+	// a reservation check runs only some of the filters, so passing it does not show that the pod fits
+	if allocate {
+		markFits(cycleState)
+	}
 	return nil
+}
+
+func markFits(cycleState *framework.CycleState) {
+	if state := getPluginErrorState(cycleState); state != nil {
+		state.lock.Lock()
+		defer state.lock.Unlock()
+		state.fits = true
+	}
 }
 
 func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []fwk.FilterPlugin, cycleState *framework.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
@@ -287,6 +309,7 @@ func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []f
 					zap.String("pluginName", plugin),
 					zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
 					zap.String("message", status.Message()))
+				recordFilterError(cycleState, fmt.Sprintf("running %q filter plugin: %s", plugin, status.Message()))
 				status = fwk.NewStatus(fwk.Error, fmt.Sprintf("Filter plugin %q failed", plugin))
 				return status
 			}
@@ -294,6 +317,72 @@ func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []f
 		}
 	}
 	return fwk.NewStatus(fwk.Success)
+}
+
+func (p *predicateManagerImpl) ReportFilterError(pod *v1.Pod, last, next *framework.CycleState) {
+	old, state := getPluginErrorState(last), getPluginErrorState(next)
+	if old == nil || state == nil {
+		return
+	}
+	old.lock.Lock()
+	defer old.lock.Unlock()
+	if old.fits {
+		return
+	}
+	if old.previous != "" {
+		recordPluginError(pod, old.previous)
+	}
+	// for a pod with a reservation, the core runs PreFilter again before it tries the other nodes
+	state.previous = old.message
+}
+
+// eventNoteLimit is the longest note the events API accepts.
+const eventNoteLimit = 1024
+
+// pluginErrorKey is the cycle state entry that holds a filter error until ReportFilterError.
+const pluginErrorKey fwk.StateKey = "yunikorn/pluginError"
+
+type pluginErrorState struct {
+	lock     locking.Mutex
+	message  string // first filter error of this cycle state
+	previous string // and of the one before
+	fits     bool
+}
+
+// Clone shares the state, as preemption checks each node with a clone of the cycle state.
+func (s *pluginErrorState) Clone() fwk.StateData { return s }
+
+// getPluginErrorState returns nil for a cycle state that is not from PreFilter.
+func getPluginErrorState(cycleState *framework.CycleState) *pluginErrorState {
+	if cycleState == nil {
+		return nil
+	}
+	if data, err := cycleState.Read(pluginErrorKey); err == nil {
+		if state, ok := data.(*pluginErrorState); ok {
+			return state
+		}
+	}
+	return nil
+}
+
+// recordFilterError keeps the first filter error of a cycle state, as the pod may still fit another node.
+func recordFilterError(cycleState *framework.CycleState, message string) {
+	state := getPluginErrorState(cycleState)
+	if state == nil {
+		return
+	}
+	state.lock.Lock()
+	defer state.lock.Unlock()
+	state.message = cmp.Or(state.message, message)
+}
+
+// recordPluginError puts a plugin error in the pod events, as the error returned to the core only names the plugin.
+func recordPluginError(pod *v1.Pod, message string) {
+	if len(message) > eventNoteLimit {
+		// the cut may split a character
+		message = strings.ToValidUTF8(message[:eventNoteLimit-len(" ...")], "") + " ..."
+	}
+	events.GetRecorder().Eventf(pod, nil, v1.EventTypeWarning, "FailedScheduling", "Scheduling", "%s", message)
 }
 
 // EnableOptionalKubernetesFeatureGates turns on the optional Kubernetes features that YuniKorn supports.

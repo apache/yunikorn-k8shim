@@ -822,6 +822,7 @@ func (ctx *Context) PreFilter(name string, allocate bool) *si.PreFilterPredicate
 	feasibleNodes, cycleState, err := ctx.predManager.PreFilter(pod, allocate)
 	ctx.schedulerCache.UnlockForReads()
 	if err == nil {
+		ctx.predManager.ReportFilterError(pod, ctx.schedulerCache.GetCycleState(pod), cycleState)
 		ctx.schedulerCache.StoreCycleState(pod, cycleState)
 		return &si.PreFilterPredicatesResponse{
 			FeasibleNodes: feasibleNodes,

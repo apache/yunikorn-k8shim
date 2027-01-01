@@ -3512,6 +3512,28 @@ func newDRAContextForTest(t *testing.T, bindingConditions []string, claims ...st
 	return context
 }
 
+// the predicate manager gets the cycle state of the last attempt together with the new one
+func TestPreFilterReportsFilterErrorOfLastAttempt(t *testing.T) {
+	context := initContextForTest()
+	pm := NewMockPredicateManager(false, false, false, false, false)
+	var last, next []*framework.CycleState
+	pm.reportFilterErrorFn = func(_ *v1.Pod, from, to *framework.CycleState) {
+		last, next = append(last, from), append(next, to)
+	}
+	context.predManager = pm
+	pod := newPodHelper("pod", "default", uid1, "", appID, v1.PodPending)
+	context.schedulerCache.UpdatePod(pod)
+
+	assert.Assert(t, context.PreFilter(uid1, true).Success)
+	first := context.schedulerCache.GetCycleState(pod)
+	assert.Assert(t, context.PreFilter(uid1, true).Success)
+	pm.failPreFilter = true
+	assert.Assert(t, !context.PreFilter(uid1, true).Success)
+	assert.Equal(t, len(last), 2, "a failed PreFilter keeps the state of the last attempt")
+	assert.Assert(t, last[0] == nil, "there is no earlier attempt")
+	assert.Assert(t, last[1] == first && next[1] == context.schedulerCache.GetCycleState(pod))
+}
+
 func TestOriginatorWithInvalidPlaceholderFlag(t *testing.T) {
 	for _, group := range []string{"", "test-group-1"} {
 		t.Run("task group="+group, func(t *testing.T) {
