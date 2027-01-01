@@ -1052,6 +1052,64 @@ func TestUpdatePod(t *testing.T) {
 	assert.Equal(t, pod3Result.Spec.NodeName, "new-node", "node name not updated")
 }
 
+// With pod-level request defaulting disabled, a resize can increase the
+// pod budget for one resource and the container request for the other.
+func TestMixedPodResize(t *testing.T) {
+	predicates.EnableOptionalKubernetesFeatureGates()
+	requests := func(cpu, memory string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(cpu), v1.ResourceMemory: resource.MustParse(memory)}
+	}
+	for _, tc := range []struct {
+		name                        string
+		budget, container, previous v1.ResourceList
+	}{
+		{"pod CPU", v1.ResourceList{v1.ResourceCPU: resource.MustParse("1250m")}, requests("500m", "896Mi"), requests("600m", "256Mi")},
+		{"pod memory", v1.ResourceList{v1.ResourceMemory: resource.MustParse("896Mi")}, requests("1250m", "256Mi"), requests("500m", "384Mi")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewSchedulerCache(client.NewMockedAPIProvider(false).GetAPIs())
+			cache.UpdateNode(newTestNode(host1, "default", nodeUID1))
+			pod := newTestPod(podName1, podUID1)
+			pod.Spec.NodeName = host1
+			pod.Spec.Resources = &v1.ResourceRequirements{Requests: tc.budget}
+			pod.Spec.Containers = []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: tc.container}}}
+			pod.Status.Phase = v1.PodRunning
+			pod.Status.AllocatedResources = tc.previous.DeepCopy()
+			pod.Status.Resources = &v1.ResourceRequirements{Requests: tc.previous.DeepCopy()}
+
+			check := func(want v1.ResourceList) {
+				t.Helper()
+				before := pod.DeepCopy()
+				assert.Assert(t, cache.UpdatePod(pod))
+				node := cache.GetNode(host1)
+				assert.Equal(t, node.Requested.MilliCPU, want.Cpu().MilliValue())
+				assert.Equal(t, node.Requested.Memory, want.Memory().Value())
+				assert.Equal(t, node.NonZeroRequested.MilliCPU, node.Requested.MilliCPU)
+				assert.Equal(t, node.NonZeroRequested.Memory, node.Requested.Memory)
+				assert.Equal(t, len(node.Pods), 1)
+				assert.Assert(t, node.Pods[0].GetPod() == pod)
+				assert.DeepEqual(t, pod, before)
+			}
+			target := requests("1250m", "896Mi")
+			check(target)
+			pod = pod.DeepCopy()
+			pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferred}}
+			check(target)
+			// Removing a victim from a snapshot must release the same amount.
+			snapshot := cache.GetNode(host1).SnapshotConcrete()
+			assert.NilError(t, snapshot.RemovePod(cache.klogger, pod))
+			assert.Equal(t, snapshot.Requested.MilliCPU, int64(0))
+			assert.Equal(t, snapshot.Requested.Memory, int64(0))
+			pod = pod.DeepCopy()
+			pod.Status.Conditions[0].Reason = v1.PodReasonInfeasible
+			check(tc.previous)
+			cache.RemovePod(pod)
+			assert.Equal(t, cache.GetNode(host1).Requested.MilliCPU, int64(0))
+			assert.Equal(t, cache.GetNode(host1).Requested.Memory, int64(0))
+		})
+	}
+}
+
 // this test verifies that an update for an assumed pod which does not carry a node name keeps
 // the assumed assignment, and that the pod of the update itself is left untouched as it can be
 // owned by the informer cache
@@ -1640,4 +1698,110 @@ func TestStoreAndDeletePodVolumes(t *testing.T) {
 	cache.RemovePod(pod)
 	assert.Equal(t, cache.DeletePodVolumes(string(pod.UID)), podVolumes, "removing the pod should not drop the volumes")
 	assert.Assert(t, cache.DeletePodVolumes(string(pod.UID)) == nil, "volumes should be deleted")
+}
+
+func TestPodResizeReportsWithOverhead(t *testing.T) {
+	predicates.EnableOptionalKubernetesFeatureGates()
+	cache := NewSchedulerCache(nil)
+	cache.UpdateNode(newTestNode(host1, "default", nodeUID1))
+	cpu := func(value string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(value)}
+	}
+	pod := newTestPod(podName1, podUID1)
+	pod.Spec.NodeName = host1
+	pod.Spec.Containers = []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: cpu("250m")}}}
+	// Decimal quantities can share storage across shallow copies.
+	budget := resource.MustParse("1")
+	budget.ToDec()
+	pod.Spec.Resources = &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: budget}}
+	pod.Spec.Overhead = cpu("50m")
+	pod.Status.AllocatedResources = cpu("1550m")
+	check := func(p *v1.Pod, want int64) {
+		t.Helper()
+		before := p.DeepCopy()
+		assert.Assert(t, cache.UpdatePod(p))
+		node := cache.GetNode(host1)
+		assert.Equal(t, node.Requested.MilliCPU, want)
+		assert.DeepEqual(t, p, before)
+		snapshot := node.SnapshotConcrete()
+		assert.NilError(t, snapshot.RemovePod(cache.klogger, p))
+		assert.Equal(t, snapshot.Requested.MilliCPU, int64(0))
+	}
+	// Allocation and application already include overhead.
+	check(pod, 1550)
+	check(pod, 1550)
+	pod = pod.DeepCopy()
+	pod.Status.Resources = &v1.ResourceRequirements{Requests: cpu("1300m")}
+	check(pod, 1550)
+	pod = pod.DeepCopy()
+	pod.Status.AllocatedResources = cpu("1050m")
+	check(pod, 1300)
+	pod = pod.DeepCopy()
+	pod.Status.Resources.Requests = cpu("1050m")
+	check(pod, 1050)
+}
+
+func TestNodeRequestsAfterContainerResize(t *testing.T) {
+	predicates.EnableOptionalKubernetesFeatureGates()
+	requests := func(cpu, memory string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(cpu), v1.ResourceMemory: resource.MustParse(memory)}
+	}
+	for _, tc := range []struct {
+		version       string
+		cpu, memoryMi int64
+	}{
+		{"v1.36.4+k3s1", 260, 116},
+		{"v1.37.0+k3s1", 510, 132},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			cache := NewSchedulerCache(nil)
+			node := newTestNode(host1, "default", nodeUID1)
+			node.Status.NodeInfo.KubeletVersion = tc.version
+			cache.UpdateNode(node)
+
+			pod := newTestPod(podName1, podUID1)
+			pod.Spec.NodeName = host1
+			pod.Generation = 3
+			pod.Spec.Containers = []v1.Container{{Name: "app", Resources: v1.ResourceRequirements{Requests: requests("10m", "100Mi")}}}
+			pod.Status = v1.PodStatus{
+				Phase: v1.PodRunning, ObservedGeneration: 3,
+				AllocatedResources: requests("10m", "100Mi"),
+				Resources:          &v1.ResourceRequirements{Requests: requests("10m", "200M")},
+				ContainerStatuses: []v1.ContainerStatus{{
+					Name: "app", AllocatedResources: requests("10m", "100Mi"),
+					Resources: &v1.ResourceRequirements{Requests: requests("10m", "100Mi")},
+				}},
+			}
+			assert.Assert(t, cache.UpdatePod(pod))
+			assert.Check(t, cache.GetNode(host1).Requested.Memory == 100<<20)
+			pod = pod.DeepCopy()
+			pod.Spec.Overhead = requests("250m", "16Mi")
+			pod.Status.AllocatedResources = requests("260m", "116Mi")
+			pod.Status.Resources.Requests = requests("260m", "116Mi")
+			before := pod.DeepCopy()
+			assert.Assert(t, cache.UpdatePod(pod))
+			assert.Equal(t, cache.GetNode(host1).Requested.MilliCPU, tc.cpu)
+			assert.Equal(t, cache.GetNode(host1).Requested.Memory, tc.memoryMi<<20)
+			assert.DeepEqual(t, pod, before)
+			// With an explicit pod CPU request both kubelets use the pod report.
+			budget := pod.DeepCopy()
+			budget.Spec.Resources = &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("10m")}}
+			assert.Assert(t, cache.UpdatePod(budget))
+			assert.Check(t, cache.GetNode(host1).Requested.MilliCPU == 510)
+			assert.Equal(t, cache.GetNode(host1).Requested.Memory, tc.memoryMi<<20)
+			assert.Assert(t, cache.UpdatePod(pod))
+			if tc.cpu == 260 {
+				upgraded := node.DeepCopy()
+				upgraded.Status.NodeInfo.KubeletVersion = "v1.37.0"
+				cache.UpdateNode(upgraded)
+				assert.Equal(t, cache.GetNode(host1).Requested.Memory, int64(132<<20))
+				assert.Check(t, cache.GetNode(host1).Requested.MilliCPU == 510)
+				cache.UpdateNode(node)
+				assert.Check(t, cache.GetNode(host1).Requested.MilliCPU == 260)
+			}
+			cache.RemovePod(pod)
+			assert.Equal(t, cache.GetNode(host1).Requested.MilliCPU, int64(0))
+			assert.Equal(t, cache.GetNode(host1).Requested.Memory, int64(0))
+		})
+	}
 }
