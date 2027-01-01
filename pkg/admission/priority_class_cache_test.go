@@ -26,6 +26,7 @@ import (
 	"gotest.tools/v3/assert"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
@@ -96,6 +97,29 @@ func TestPriorityClassHandlers(t *testing.T) {
 		return !cache.priorityClassExists(testPC)
 	}, 10*time.Millisecond, 10*time.Second)
 	assert.NilError(t, err)
+}
+
+func TestPriorityClassHandlerTombstone(t *testing.T) {
+	pcCache, err := NewPriorityClassCache(nil)
+	assert.NilError(t, err)
+	handler := &priorityClassUpdateHandler{cache: pcCache}
+	priorityClass := &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        testPC,
+			Annotations: map[string]string{constants.AnnotationAllowPreemption: constants.False},
+		},
+	}
+	handler.OnAdd(priorityClass, false)
+	assert.Assert(t, pcCache.priorityClassExists(testPC), "priority class not added")
+	assert.Assert(t, !pcCache.isPreemptSelfAllowed(testPC), "annotation not processed")
+
+	// a delete missed by the watch arrives as a tombstone
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: testPC, Obj: priorityClass})
+	assert.Assert(t, !pcCache.priorityClassExists(testPC), "priority class not removed on tombstone delete")
+	assert.Assert(t, pcCache.isPreemptSelfAllowed(testPC), "removed priority class should allow preemption")
+
+	// a tombstone without a priority class is ignored
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "unknown", Obj: "not a priority class"})
 }
 
 func TestGetBoolAnnotation(t *testing.T) {

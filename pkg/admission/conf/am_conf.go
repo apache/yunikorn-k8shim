@@ -244,7 +244,7 @@ func (h *configMapUpdateHandler) OnDelete(obj any) {
 	case *v1.ConfigMap:
 		cm = t
 	case cache.DeletedFinalStateUnknown:
-		cm = utils.Convert2ConfigMap(obj)
+		cm = utils.Convert2ConfigMap(t.Obj)
 	default:
 		log.Log(log.AdmissionConf).Warn("unable to convert to configmap")
 		return

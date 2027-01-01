@@ -23,7 +23,10 @@ import (
 
 	"gotest.tools/v3/assert"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 
+	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	schedulerconf "github.com/apache/yunikorn-k8shim/pkg/conf"
 )
 
@@ -127,4 +130,31 @@ func TestConfigMapVars(t *testing.T) {
 		},
 	}}, false)
 	assert.Equal(t, conf.GetPolicyGroup(), "testPolicyGroup2")
+}
+
+func TestConfigMapHandlerDelete(t *testing.T) {
+	conf := NewAdmissionControllerConf([]*v1.ConfigMap{nil, nil})
+	handler := &configMapUpdateHandler{conf: conf}
+	cm := &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      constants.ConfigMapName,
+			Namespace: conf.GetNamespace(),
+		},
+		Data: map[string]string{AMFilteringBypassNamespaces: "^test-ns$"},
+	}
+
+	handler.OnAdd(cm, false)
+	assert.Equal(t, conf.GetBypassNamespaces()[0].String(), "^test-ns$")
+	handler.OnDelete(cm)
+	assert.Equal(t, conf.GetBypassNamespaces()[0].String(), DefaultFilteringBypassNamespaces, "defaults not restored on delete")
+
+	// a delete missed by the watch arrives as a tombstone
+	handler.OnAdd(cm, false)
+	assert.Equal(t, conf.GetBypassNamespaces()[0].String(), "^test-ns$")
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: cm.Namespace + "/" + cm.Name, Obj: cm})
+	assert.Equal(t, conf.GetBypassNamespaces()[0].String(), DefaultFilteringBypassNamespaces, "defaults not restored on tombstone delete")
+
+	// a tombstone without a config map is ignored
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "unknown", Obj: "not a config map"})
+	assert.Equal(t, conf.GetBypassNamespaces()[0].String(), DefaultFilteringBypassNamespaces)
 }
