@@ -36,8 +36,8 @@ type KubeClient interface {
 	// Delete a pod from a host
 	Delete(ctx context.Context, pod *v1.Pod) error
 
-	// Update the status of a pod
-	UpdateStatus(ctx context.Context, pod *v1.Pod) (*v1.Pod, error)
+	// Apply update to the latest status of a pod and write it; update runs again on a conflict
+	UpdateStatus(ctx context.Context, pod *v1.Pod, update func(*v1.PodStatus)) (*v1.Pod, error)
 
 	// Get a pod
 	Get(podNamespace string, podName string) (*v1.Pod, error)
