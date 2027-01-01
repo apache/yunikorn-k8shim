@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"sync"
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
@@ -46,6 +45,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 
 	"github.com/apache/yunikorn-k8shim/pkg/common/events"
+	"github.com/apache/yunikorn-k8shim/pkg/locking"
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 	"github.com/apache/yunikorn-scheduler-interface/lib/go/si"
 )
@@ -59,7 +59,7 @@ type PredicateManager interface {
 	// Returns the victim index that allows the pod to fit, or -1 if none.
 	PreemptionFilter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, victims []*v1.Pod, startIndex int) (index int, filterErrors map[string]int32)
 	// ReportFilterError takes the last and the new cycle state of a pod. The first Filter error of a cycle state goes
-	// in the pod events at the second call after it, if no node passed Filter in between.
+	// in the pod events at the second call after it, unless the pod fits a node in between.
 	ReportFilterError(pod *v1.Pod, last, next *framework.CycleState)
 	// Reserve Binding cycle - Reserve the node
 	Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error
@@ -276,7 +276,7 @@ func (p *predicateManagerImpl) Filter(pod *v1.Pod, node *framework.NodeInfo, cyc
 	if !status.IsSuccess() {
 		return errors.New(status.Message())
 	}
-	// a reservation check runs other filters, so it does not show that the pod fits
+	// a reservation check runs only some of the filters, so passing it does not show that the pod fits
 	if allocate {
 		markFits(cycleState)
 	}
@@ -309,7 +309,7 @@ func (p *predicateManagerImpl) runFilterPlugins(ctx context.Context, plugins []f
 					zap.String("pluginName", plugin),
 					zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
 					zap.String("message", status.Message()))
-				recordFilterError(cycleState, pod, fmt.Sprintf("running %q filter plugin: %s", plugin, status.Message()))
+				recordFilterError(cycleState, fmt.Sprintf("running %q filter plugin: %s", plugin, status.Message()))
 				status = fwk.NewStatus(fwk.Error, fmt.Sprintf("Filter plugin %q failed", plugin))
 				return status
 			}
@@ -343,7 +343,7 @@ const eventNoteLimit = 1024
 const pluginErrorKey fwk.StateKey = "yunikorn/pluginError"
 
 type pluginErrorState struct {
-	lock     sync.Mutex
+	lock     locking.Mutex
 	message  string // first filter error of this cycle state
 	previous string // and of the one before
 	fits     bool
@@ -366,10 +366,9 @@ func getPluginErrorState(cycleState *framework.CycleState) *pluginErrorState {
 }
 
 // recordFilterError keeps the first filter error of a cycle state, as the pod may still fit another node.
-func recordFilterError(cycleState *framework.CycleState, pod *v1.Pod, message string) {
+func recordFilterError(cycleState *framework.CycleState, message string) {
 	state := getPluginErrorState(cycleState)
 	if state == nil {
-		recordPluginError(pod, message)
 		return
 	}
 	state.lock.Lock()
