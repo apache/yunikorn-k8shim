@@ -20,6 +20,10 @@ package shim
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -910,6 +914,30 @@ func TestAllocationRestoredOnNodeRegistration(t *testing.T) {
 			cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
 		})
 	}
+}
+
+// TestNewShimSchedulerLogsCause verifies that a failure to create the API factory says why.
+func TestNewShimSchedulerLogsCause(t *testing.T) {
+	// the failure exits the process, so it runs in a copy of the test binary
+	if kubeconfig := os.Getenv("TEST_FATAL_KUBECONFIG"); kubeconfig != "" {
+		NewShimScheduler(nil, &schedulerconf.SchedulerConf{KubeConfig: kubeconfig}, nil)
+		return
+	}
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	assert.NilError(t, os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: "http://127.0.0.1:1"}}]
+contexts: [{name: c, context: {cluster: c, user: u}}]
+current-context: c
+users: [{name: u, user: {}}]
+`), 0o600))
+	//nolint:gosec // os.Args[0] is this test binary
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestNewShimSchedulerLogsCause$")
+	// inside a pod the in-cluster config would win over the kubeconfig
+	cmd.Env = append(os.Environ(), "TEST_FATAL_KUBECONFIG="+kubeconfig, "KUBERNETES_SERVICE_HOST=")
+	out, err := cmd.CombinedOutput()
+	assert.ErrorContains(t, err, "exit status 1")
+	assert.Assert(t, strings.Contains(string(out), "failed to read the server version"), "output: %s", out)
 }
 
 func createTestPod(queue string, appID string, taskID string, taskResource *si.Resource) *v1.Pod {

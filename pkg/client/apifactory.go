@@ -20,6 +20,7 @@ package client
 
 import (
 	"errors"
+	"fmt"
 
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -145,7 +146,7 @@ func NewAPIFactory(scheduler api.SchedulerAPI, configs *conf.SchedulerConf, test
 		return nil, err
 	}
 
-	return &APIFactory{
+	factory := &APIFactory{
 		clients: &Clients{
 			KubeClient:                     kubeClient,
 			SchedulerAPI:                   scheduler,
@@ -176,7 +177,12 @@ func NewAPIFactory(scheduler api.SchedulerAPI, configs *conf.SchedulerConf, test
 		testMode: testMode,
 		stopChan: make(chan struct{}),
 		lock:     &locking.RWMutex{},
-	}, nil
+	}
+	// IsFeatureEnabled reports false when the version cannot be read, so fail here instead
+	if _, err := factory.clients.getServerVersion(); err != nil {
+		return nil, fmt.Errorf("failed to read the server version: %w", err)
+	}
+	return factory, nil
 }
 
 // stripManagedFields removes the managed fields from objects received by the informers as we do not need them.

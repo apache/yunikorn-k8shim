@@ -68,7 +68,7 @@ var (
 func NewShimScheduler(scheduler api.SchedulerAPI, configs *conf.SchedulerConf, bootstrapConfigMaps []*v1.ConfigMap) *KubernetesShim {
 	apiFactory, err := client.NewAPIFactory(scheduler, configs, false)
 	if err != nil {
-		log.Log(log.Shim).Fatal("problem in creating the api factory")
+		log.Log(log.Shim).Fatal("problem in creating the api factory", zap.Error(err))
 		return nil
 	}
 	context := cache.NewContextWithBootstrapConfigMaps(apiFactory, bootstrapConfigMaps)
