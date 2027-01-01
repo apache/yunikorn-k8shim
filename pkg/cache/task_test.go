@@ -1499,7 +1499,7 @@ func TestPostTaskAllocated_VolumeBindExhaustedReschedules(t *testing.T) {
 	assert.Assert(t, rollbackSent.Load(), "SCHEDULING_FAILED_ON_RM release request should be sent")
 }
 
-// TestPostTaskAllocated_RevertsPodVolumes verifies that the volumes AssumePod assumed are reverted once
+// TestPostTaskAllocated_RevertsPodVolumes verifies that the volumes assumed for a pod are reverted
 // when a bind fails before BindPodVolumes, and not when it fails later.
 func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 	deleteNode := func(ctx *Context, _ *test.VolumeBinderMock) {
@@ -1511,6 +1511,13 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 	failVolumeBind := func(_ *Context, binder *test.VolumeBinderMock) {
 		binder.EnableBindPodVolumesError("permanent volume bind error")
 	}
+	failAssume := func(_ *Context, binder *test.VolumeBinderMock) {
+		binder.SetAssumePodVolumesError("assume failed")
+	}
+	boundAtAssume := func(_ *Context, binder *test.VolumeBinderMock) {
+		binder.SetAllBound(true)
+	}
+	// the delete reverts the stored volumes, the bind those it assumed again
 	deleteAtLookup := func(ctx *Context, binder *test.VolumeBinderMock) {
 		binder.MockFindPodVolumesFn(func() { ctx.DeletePod(ctx.schedulerCache.GetPod(pod1UID)) })
 	}
@@ -1531,8 +1538,10 @@ func TestPostTaskAllocated_RevertsPodVolumes(t *testing.T) {
 	}{
 		{name: "node deleted before the volume bind", setup: deleteNode, reverts: 1},
 		{name: "volume conflict before the volume bind", setup: conflictVolumes, reverts: 1},
+		{name: "assume fails before the volume bind", setup: failAssume, reverts: 1},
+		{name: "volumes bound before the volume bind", setup: boundAtAssume, podBinds: 2},
 		{name: "volume bind fails", setup: failVolumeBind, volumeBinds: 2},
-		{name: "pod deleted during the volume lookup", setup: deleteAtLookup, deletesPod: true, reverts: 1},
+		{name: "pod deleted during the volume lookup", setup: deleteAtLookup, deletesPod: true, reverts: 2},
 		{name: "pod removed from the cache during the volume lookup", setup: removeAtLookup, volumeBinds: 1, podBinds: 2},
 		{name: "pod deleted during the volume bind", setup: deleteAtBind, deletesPod: true, volumeBinds: 1, podBinds: 2},
 		{name: "pod bind fails after the volume bind", volumeBinds: 1, podBinds: 2},
