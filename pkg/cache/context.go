@@ -71,6 +71,8 @@ var (
 	ErrorPodNotFound        = errors.New("predicates were not run because pod was not found in cache")
 	ErrorNodeNotFound       = errors.New("predicates were not run because node was not found in cache")
 	ErrorCycleStateNotFound = errors.New("predicates were not run because pod's cycle state was not found in cache")
+	errPodRemoved           = errors.New("pod was removed")
+	errNodeRemoved          = errors.New("node was removed")
 
 	defaultForeignPodDeleteBackoff = wait.Backoff{
 		Steps:    5,
@@ -1041,7 +1043,7 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 			stored := ctx.schedulerCache.DeletePodVolumes(podKey)
 			if stored == nil && ctx.schedulerCache.GetPod(podKey) == nil {
 				// the pod was removed during the bind; the prefix stops the retries
-				return fmt.Errorf("binding volumes: pod %s was removed", pod.Name)
+				return fmt.Errorf("binding volumes: %w: %s", errPodRemoved, pod.Name)
 			}
 			err = ctx.apiProvider.GetAPIs().VolumeBinder.BindPodVolumes(context.Background(), assumedPod, volumes)
 			if err != nil {
@@ -1050,11 +1052,25 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 					zap.String("nodeName", assumedPod.Spec.NodeName),
 					zap.Int("dynamicProvisions", len(volumes.DynamicProvisions)),
 					zap.Int("staticBindings", len(volumes.StaticBindings)))
+				if isVolumeBinderPodNotFound(err) {
+					return fmt.Errorf("%w: %w", err, errPodRemoved)
+				}
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// isVolumeBinderPodNotFound reports whether the volume binder did not find the pod. Unlike API calls on the pod, it also returns a NotFound for a missing node.
+func isVolumeBinderPodNotFound(err error) bool {
+	var status apierrors.APIStatus
+	if !apierrors.IsNotFound(err) || !errors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	// the pod lister sets the kind to "pod"
+	return details != nil && details.Kind == "pod"
 }
 
 // assume a pod will be running on a node, in scheduler, we maintain
@@ -1065,62 +1081,65 @@ func (ctx *Context) bindPodVolumes(pod *v1.Pod) error {
 func (ctx *Context) AssumePod(name, node string) error {
 	ctx.lock.Lock()
 	defer ctx.lock.Unlock()
-	if pod := ctx.schedulerCache.GetPod(name); pod != nil {
-		// when add assumed pod, we make a copy of the pod to avoid
-		// modifying its original reference. otherwise, it may have
-		// race when some other go-routines accessing it in parallel.
-		if targetNode := ctx.schedulerCache.GetNode(node); targetNode != nil {
-			assumedPod := pod.DeepCopy()
-			// assume pod volumes, this will update bindings info in cache
-			// assume pod volumes before assuming the pod
-			// this will update scheduler cache with essential PV/PVC binding info
-			var allBound bool
-			var err error
-			// retrieve the volume claims
-			podVolumeClaims, err := ctx.apiProvider.GetAPIs().VolumeBinder.GetPodVolumeClaims(ctx.klogger, pod)
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to get pod volume claims",
-					zap.String("podName", assumedPod.Name),
-					zap.Error(err))
-				return err
-			}
-
-			// retrieve volumes
-			volumes, reasons, err := ctx.apiProvider.GetAPIs().VolumeBinder.FindPodVolumes(ctx.klogger, pod, podVolumeClaims, targetNode.Node())
-			if err != nil {
-				log.Log(log.ShimContext).Error("Failed to find pod volumes",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", node),
-					zap.Error(err))
-				return err
-			}
-			if len(reasons) > 0 {
-				sReasons := make([]string, len(reasons))
-				for i, reason := range reasons {
-					sReasons[i] = string(reason)
-				}
-				sReason := strings.Join(sReasons, ", ")
-				err = fmt.Errorf("pod %s has conflicting volume claims: %s", pod.Name, sReason)
-				log.Log(log.ShimContext).Error("Pod has conflicting volume claims",
-					zap.String("podName", assumedPod.Name),
-					zap.String("nodeName", node),
-					zap.Error(err))
-				return err
-			}
-			allBound, err = ctx.apiProvider.GetAPIs().VolumeBinder.AssumePodVolumes(ctx.klogger, pod, node, volumes)
-			if err != nil {
-				return err
-			}
-			if !allBound {
-				ctx.schedulerCache.StorePodVolumes(string(pod.UID), volumes)
-			}
-
-			// assign the node name for pod
-			assumedPod.Spec.NodeName = node
-			ctx.schedulerCache.AssumePod(assumedPod, allBound)
-			return nil
-		}
+	pod := ctx.schedulerCache.GetPod(name)
+	if pod == nil {
+		return fmt.Errorf("%w: %s", errPodRemoved, name)
 	}
+	targetNode := ctx.schedulerCache.GetNode(node)
+	if targetNode == nil {
+		return fmt.Errorf("%w: %s", errNodeRemoved, node)
+	}
+	// when add assumed pod, we make a copy of the pod to avoid
+	// modifying its original reference. otherwise, it may have
+	// race when some other go-routines accessing it in parallel.
+	assumedPod := pod.DeepCopy()
+	// assume pod volumes, this will update bindings info in cache
+	// assume pod volumes before assuming the pod
+	// this will update scheduler cache with essential PV/PVC binding info
+	var allBound bool
+	var err error
+	// retrieve the volume claims
+	podVolumeClaims, err := ctx.apiProvider.GetAPIs().VolumeBinder.GetPodVolumeClaims(ctx.klogger, pod)
+	if err != nil {
+		log.Log(log.ShimContext).Error("Failed to get pod volume claims",
+			zap.String("podName", assumedPod.Name),
+			zap.Error(err))
+		return err
+	}
+
+	// retrieve volumes
+	volumes, reasons, err := ctx.apiProvider.GetAPIs().VolumeBinder.FindPodVolumes(ctx.klogger, pod, podVolumeClaims, targetNode.Node())
+	if err != nil {
+		log.Log(log.ShimContext).Error("Failed to find pod volumes",
+			zap.String("podName", assumedPod.Name),
+			zap.String("nodeName", node),
+			zap.Error(err))
+		return err
+	}
+	if len(reasons) > 0 {
+		sReasons := make([]string, len(reasons))
+		for i, reason := range reasons {
+			sReasons[i] = string(reason)
+		}
+		sReason := strings.Join(sReasons, ", ")
+		err = fmt.Errorf("pod %s has conflicting volume claims: %s", pod.Name, sReason)
+		log.Log(log.ShimContext).Error("Pod has conflicting volume claims",
+			zap.String("podName", assumedPod.Name),
+			zap.String("nodeName", node),
+			zap.Error(err))
+		return err
+	}
+	allBound, err = ctx.apiProvider.GetAPIs().VolumeBinder.AssumePodVolumes(ctx.klogger, pod, node, volumes)
+	if err != nil {
+		return err
+	}
+	if !allBound {
+		ctx.schedulerCache.StorePodVolumes(string(pod.UID), volumes)
+	}
+
+	// assign the node name for pod
+	assumedPod.Spec.NodeName = node
+	ctx.schedulerCache.AssumePod(assumedPod, allBound)
 	return nil
 }
 

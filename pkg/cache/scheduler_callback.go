@@ -76,6 +76,10 @@ func (callback *AsyncRMCallback) UpdateAllocation(response *si.AllocationRespons
 		// ConditionWithContextFunc receives a context derived from callback.stopCtx; closure accesses callback.context directly.
 		err := wait.ExponentialBackoffWithContext(callback.stopCtx, backOff, func(_ context.Context) (bool, error) {
 			if assumeErr := callback.context.AssumePod(alloc.AllocationKey, alloc.NodeID); assumeErr != nil {
+				if errors.Is(assumeErr, errPodRemoved) || errors.Is(assumeErr, errNodeRemoved) {
+					log.Log(log.ShimRMCallback).Info("AssumePod failed, not retrying", zap.Error(assumeErr))
+					return false, assumeErr
+				}
 				log.Log(log.ShimRMCallback).Error("AssumePod failed, retrying", zap.Error(assumeErr))
 				lastErr = assumeErr
 				return false, nil
@@ -100,7 +104,17 @@ func (callback *AsyncRMCallback) UpdateAllocation(response *si.AllocationRespons
 			// delete the cycle state
 			callback.context.schedulerCache.DeleteCycleState(task.GetTaskPod())
 
-			if task.IsPlaceholder() {
+			if errors.Is(err, errPodRemoved) {
+				task.lock.Lock()
+				task.releaseRemovedPod(task.pod, nil, alloc.NodeID, false)
+				continue
+			}
+			if errors.Is(err, errNodeRemoved) && utils.IsAssignedPod(task.GetTaskPod()) {
+				// a rollback would let the core place a bound pod on another node
+				task.MarkPreviouslyAllocated(alloc.AllocationKey, alloc.NodeID)
+				continue
+			}
+			if task.IsPlaceholder() && !errors.Is(err, errNodeRemoved) {
 				// Placeholder tasks do not have volume bindings, so AssumePod failure
 				// is unexpected and unrecoverable; wrap the error with context.
 				wrappedErr := fmt.Errorf("placeholder task does not have volume bindings, AssumePod failed: %w", err)
