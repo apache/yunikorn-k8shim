@@ -3315,6 +3315,84 @@ func TestPreFilterRunsPostFilter(t *testing.T) {
 	}
 }
 
+// A node can go away while the nodes are filtered again for PostFilter.
+func TestPostFilterSkipsRemovedNode(t *testing.T) {
+	ctx := newDRAContextWithClaims(t, nil, func(c *apiresourcev1.ResourceClaim) {
+		c.Status.Allocation = &apiresourcev1.AllocationResult{}
+	}, "claim-1")
+	err := utils.WaitForCondition(func() bool {
+		_, getErr := ctx.draManager.ResourceClaims().Get("default", "claim-1")
+		return getErr == nil
+	}, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "claim not synced")
+	nodes := []string{Host1, Host2}
+	for _, name := range nodes {
+		ctx.schedulerCache.UpdateNode(nodeForTest(name, "10G", "10"))
+	}
+	pod := addClaimPod(ctx, "dra-uid")
+	pm := NewMockPredicateManager(false, true, false, false, false)
+	pm.filterMessage = claimNotAvailable
+	ctx.predManager = pm
+	ctx.postFilterDelay = 0
+	called := make(chan struct{}, 1)
+	pm.postFilterFn = func(*v1.Pod, *framework.CycleState) bool {
+		called <- struct{}{}
+		return false
+	}
+	assert.Assert(t, ctx.PreFilter(string(pod.UID), true).Success)
+	assert.Assert(t, ctx.IsPodFitNode(string(pod.UID), Host1, true) != nil)
+
+	var filtered []string
+	var removal sync.WaitGroup
+	pm.filterFn = func(node *framework.NodeInfo, _ *framework.CycleState) {
+		filtered = append(filtered, node.Node().Name)
+		if len(filtered) > 1 {
+			return
+		}
+		other := nodes[1-slices.Index(nodes, node.Node().Name)]
+		removal.Go(func() { ctx.schedulerCache.RemoveNode(nodeForTest(other, "10G", "10")) })
+		// let RemoveNode wait for the lock that Filter holds, so that it runs before the next node is read
+		time.Sleep(100 * time.Millisecond)
+	}
+	assert.Equal(t, ctx.PreFilter(string(pod.UID), true).ErrorMessage, ErrorClaimsUpdating.Error())
+	removal.Wait()
+	assert.Equal(t, len(filtered), 1, "the removed node was filtered")
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("PostFilter was not called")
+	}
+}
+
+// An older claim from the API server must not replace the newer one in the cache.
+func TestRefreshClaimsKeepsNewerClaim(t *testing.T) {
+	ctx := newDRAContextWithClaims(t, nil, func(c *apiresourcev1.ResourceClaim) {
+		c.ResourceVersion = "10"
+		c.Status.Allocation = &apiresourcev1.AllocationResult{}
+	}, "claim-1")
+	cached := func() *apiresourcev1.ResourceClaim {
+		claim, getErr := ctx.draManager.ResourceClaims().Get("default", "claim-1")
+		if getErr != nil {
+			return nil
+		}
+		return claim
+	}
+	err := utils.WaitForCondition(func() bool { return cached() != nil }, 10*time.Millisecond, time.Second)
+	assert.NilError(t, err, "claim not synced")
+	kube, ok := ctx.apiProvider.GetAPIs().KubeClient.GetClientSet().(*fake.Clientset)
+	assert.Assert(t, ok)
+	kube.PrependReactor("get", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		older := cached().DeepCopy()
+		older.ResourceVersion, older.Status.Allocation = "9", nil
+		return true, older, nil
+	})
+
+	ctx.refreshClaims(addClaimPod(ctx, uid1))
+
+	assert.Equal(t, cached().ResourceVersion, "10")
+	assert.Assert(t, cached().Status.Allocation != nil)
+}
+
 func TestPreFilterDeallocatesClaimOfAnotherNode(t *testing.T) {
 	consumer := func(uid types.UID) []apiresourcev1.ResourceClaimConsumerReference {
 		return []apiresourcev1.ResourceClaimConsumerReference{{Resource: "pods", Name: "consumer", UID: uid}}
