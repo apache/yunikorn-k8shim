@@ -63,11 +63,23 @@ type SchedulerCache struct {
 	nodesInfoPodsWithAffinity                          atomic.Pointer[[]fwk.NodeInfo]
 	nodesInfoPodsWithReqAntiAffinity                   atomic.Pointer[[]fwk.NodeInfo]
 	nodesInfoPodsWithRequiredNonHostScopedAntiAffinity atomic.Pointer[[]fwk.NodeInfo]
+
+	// generation-based incremental snapshot tracking (protected by cache.lock for writes)
+	nodeItems              map[string]*nodeInfoListItem
+	headNode               *nodeInfoListItem
+	generation             int64
+	pvcGeneration          int64
+	removedNodesGeneration int64
+	// snapshotMu serializes UpdateSnapshot calls independently from cache.lock;
+	// snapshot holds the latest immutable published CacheSnapshot for lock-free predicate reads.
+	snapshotMu locking.Mutex
+	snapshot   atomic.Pointer[CacheSnapshot]
 }
 
 func NewSchedulerCache(clients *client.Clients) *SchedulerCache {
 	cache := &SchedulerCache{
 		nodesMap:       make(map[string]*framework.NodeInfo),
+		nodeItems:      make(map[string]*nodeInfoListItem),
 		podsMap:        make(map[string]*v1.Pod),
 		pcMap:          make(map[string]*schedulingv1.PriorityClass),
 		assignedPods:   make(map[string]string),
@@ -216,8 +228,10 @@ func (cache *SchedulerCache) updateNode(node *v1.Node) (*v1.Node, []*v1.Pod) {
 		log.Log(log.ShimCacheExternal).Debug("Adding node to cache", zap.String("nodeName", node.Name))
 		nodeInfo = framework.NewNodeInfo()
 		cache.nodesMap[node.Name] = nodeInfo
+		cache.nodeItems[node.Name] = &nodeInfoListItem{info: nodeInfo}
 		cache.nodesInfo.Store(nil)
 		nodeInfo.SetNode(node)
+		cache.touchNode(node.Name)
 
 		// look for orphaned pods to adopt
 		for _, pod := range cache.orphanedPods {
@@ -231,6 +245,7 @@ func (cache *SchedulerCache) updateNode(node *v1.Node) (*v1.Node, []*v1.Pod) {
 		log.Log(log.ShimCacheExternal).Debug("Updating node in cache", zap.String("nodeName", node.Name))
 		prevNode = nodeInfo.Node()
 		nodeInfo.SetNode(node)
+		cache.touchNode(node.Name)
 	}
 
 	// affinity lists only depend on pod membership: adopted pods are handled by updatePod and
@@ -284,6 +299,7 @@ func (cache *SchedulerCache) removeNode(node *v1.Node) (*v1.Node, []*v1.Pod) {
 
 	log.Log(log.ShimCacheExternal).Debug("Removing node from cache", zap.String("nodeName", node.Name))
 	delete(cache.nodesMap, node.Name)
+	cache.removeNodeFromList(node.Name)
 	cache.nodesInfo.Store(nil)
 	// the node drops out of the cached lists only if it actually held affinity pods
 	if len(nodeInfo.PodsWithAffinity) > 0 {
@@ -392,6 +408,7 @@ func (cache *SchedulerCache) updatePod(pod *v1.Pod) bool {
 						zap.String("nodeName", nodeName),
 						zap.Error(err))
 				}
+				cache.touchNode(nodeName)
 				cache.updatePVCRefCounts(nodeInfo, false)
 				cache.invalidateAffinityLists(nodeInfo, affinityBefore, antiAffinityBefore, nonHostAntiAffinityBefore)
 			}
@@ -429,6 +446,7 @@ func (cache *SchedulerCache) updatePod(pod *v1.Pod) bool {
 			nonHostAntiAffinityBefore := len(nodeInfo.PodsWithRequiredNonHostScopedAntiAffinity)
 			nodeInfo.AddPod(pod)
 			cache.assignedPods[key] = pod.Spec.NodeName
+			cache.touchNode(pod.Spec.NodeName)
 			cache.invalidateAffinityLists(nodeInfo, affinityBefore, antiAffinityBefore, nonHostAntiAffinityBefore)
 			cache.updatePVCRefCounts(nodeInfo, false)
 		}
@@ -475,9 +493,10 @@ func (cache *SchedulerCache) removePod(pod *v1.Pod) {
 					zap.String("nodeName", nodeName),
 					zap.Error(err))
 			}
+			cache.touchNode(nodeName)
 			cache.invalidateAffinityLists(nodeInfo, affinityBefore, antiAffinityBefore, nonHostAntiAffinityBefore)
+			cache.updatePVCRefCounts(nodeInfo, false)
 		}
-		cache.updatePVCRefCounts(nodeInfo, false)
 	}
 	delete(cache.podsMap, key)
 	delete(cache.assignedPods, key)
@@ -641,19 +660,24 @@ func (cache *SchedulerCache) nodePodCount() int {
 	return result
 }
 
-// IsPVCUsedByPods determines if a given volume claim is in use by any current pods. This is explicitly for the use
-// of the predicate shared lister and requires that the scheduler cache lock be held while accessing.
+// IsPVCUsedByPods determines if a given volume claim is in use by any current pods.
 func (cache *SchedulerCache) IsPVCUsedByPods(key string) bool {
+	cache.lock.RLock()
+	defer cache.lock.RUnlock()
 	_, ok := cache.pvcRefCounts[key]
 	return ok
 }
 
 func (cache *SchedulerCache) updatePVCRefCounts(node *framework.NodeInfo, removeNode bool) {
 	nodeName := node.Node().Name
+	changed := false
 	for k, v := range cache.pvcRefCounts {
-		delete(v, nodeName)
-		if len(v) == 0 {
-			delete(cache.pvcRefCounts, k)
+		if _, exists := v[nodeName]; exists {
+			delete(v, nodeName)
+			changed = true
+			if len(v) == 0 {
+				delete(cache.pvcRefCounts, k)
+			}
 		}
 	}
 
@@ -665,7 +689,12 @@ func (cache *SchedulerCache) updatePVCRefCounts(node *framework.NodeInfo, remove
 				cache.pvcRefCounts[k] = entry
 			}
 			entry[nodeName] = count
+			changed = true
 		}
+	}
+	if changed {
+		cache.generation++
+		cache.pvcGeneration = cache.generation
 	}
 }
 
@@ -678,13 +707,21 @@ func (cache *SchedulerCache) GetCycleState(pod *v1.Pod) *framework.CycleState {
 	return cache.podsCycleState[string(pod.UID)]
 }
 
-func (cache *SchedulerCache) StoreCycleState(pod *v1.Pod, cycleState *framework.CycleState) {
+// StoreCycleState stores the cycle state for the given pod if and only if the pod
+// is still present in the cache. Returns false if the pod was removed concurrently
+// (e.g. during lock-free PreFilter), preventing orphaned cycle state entries.
+func (cache *SchedulerCache) StoreCycleState(pod *v1.Pod, cycleState *framework.CycleState) bool {
 	if pod == nil {
-		return
+		return false
 	}
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
-	cache.podsCycleState[string(pod.UID)] = cycleState
+	key := string(pod.UID)
+	if _, ok := cache.podsMap[key]; !ok {
+		return false
+	}
+	cache.podsCycleState[key] = cycleState
+	return true
 }
 
 func (cache *SchedulerCache) DeleteCycleState(pod *v1.Pod) {
