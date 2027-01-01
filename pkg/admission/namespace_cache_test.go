@@ -32,41 +32,19 @@ import (
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
 )
 
-const (
-	testNS  = "test-ns"
-	trueStr = "true"
-)
+const testNS = "test-ns"
 
-func TestFlags(t *testing.T) {
+func TestEnableYuniKorn(t *testing.T) {
 	cache, nsErr := NewNamespaceCache(nil)
 	assert.NilError(t, nsErr)
-	cache.nameSpaces["notset"] = nsFlags{
-		enableYuniKorn: UNSET,
-		generateAppID:  UNSET,
-	}
-	cache.nameSpaces["exist-unset"] = nsFlags{
-		enableYuniKorn: FALSE,
-		generateAppID:  FALSE,
-	}
-	cache.nameSpaces["exist-set"] = nsFlags{
-		enableYuniKorn: TRUE,
-		generateAppID:  TRUE,
-	}
-	cache.nameSpaces["generate-set"] = nsFlags{
-		enableYuniKorn: UNSET,
-		generateAppID:  TRUE,
-	}
+	cache.nameSpaces["notset"] = UNSET
+	cache.nameSpaces["disabled"] = FALSE
+	cache.nameSpaces["enabled"] = TRUE
 
-	assert.Equal(t, UNSET, cache.enableYuniKorn(""), "not in cache")
-	assert.Equal(t, UNSET, cache.generateAppID(""), "not in cache")
-	assert.Equal(t, UNSET, cache.enableYuniKorn("notset"), "exist not set")
-	assert.Equal(t, UNSET, cache.generateAppID("notset"), "exist not set")
-	assert.Equal(t, FALSE, cache.enableYuniKorn("exist-unset"), "exist enable not set")
-	assert.Equal(t, FALSE, cache.generateAppID("exist-unset"), "exist generate not set")
-	assert.Equal(t, TRUE, cache.enableYuniKorn("exist-set"), "exist enable set")
-	assert.Equal(t, TRUE, cache.generateAppID("exist-set"), "exist generate set")
-	assert.Equal(t, UNSET, cache.enableYuniKorn("generate-set"), "only generate set")
-	assert.Equal(t, TRUE, cache.generateAppID("generate-set"), "generate should be set")
+	assert.Equal(t, UNSET, cache.enableYuniKorn("missing"))
+	assert.Equal(t, UNSET, cache.enableYuniKorn("notset"))
+	assert.Equal(t, FALSE, cache.enableYuniKorn("disabled"))
+	assert.Equal(t, TRUE, cache.enableYuniKorn("enabled"))
 }
 
 func TestNamespaceHandlers(t *testing.T) {
@@ -103,8 +81,7 @@ func TestNamespaceHandlers(t *testing.T) {
 
 	// validate OnUpdate
 	ns2 := ns.DeepCopy()
-	ns2.Annotations = map[string]string{constants.AnnotationEnableYuniKorn: trueStr,
-		constants.AnnotationGenerateAppID: "false"}
+	ns2.Annotations = map[string]string{constants.AnnotationEnableYuniKorn: constants.True}
 
 	_, err = nsInterface.Update(context.Background(), ns2, metav1.UpdateOptions{})
 	assert.NilError(t, err)
@@ -113,19 +90,15 @@ func TestNamespaceHandlers(t *testing.T) {
 		return cache.enableYuniKorn(testNS) == TRUE
 	}, 10*time.Millisecond, 5*time.Second)
 	assert.NilError(t, err)
-	assert.Equal(t, FALSE, cache.generateAppID(testNS), "generate should have been set to false")
 
-	ns2 = ns.DeepCopy()
-	ns2.Annotations = map[string]string{constants.AnnotationGenerateAppID: trueStr}
-
-	_, err = nsInterface.Update(context.Background(), ns2, metav1.UpdateOptions{})
+	// Removing the annotation restores namespace filtering.
+	_, err = nsInterface.Update(context.Background(), ns, metav1.UpdateOptions{})
 	assert.NilError(t, err)
 
 	err = utils.WaitForCondition(func() bool {
-		return cache.generateAppID(testNS) == TRUE
+		return cache.enableYuniKorn(testNS) == UNSET
 	}, 10*time.Millisecond, 5*time.Second)
-	assert.NilError(t, err)
-	assert.Equal(t, UNSET, cache.enableYuniKorn(testNS), "enable should have been cleared")
+	assert.NilError(t, err, "enable should have been cleared")
 
 	// validate OnDelete
 	err = nsInterface.Delete(context.Background(), ns.Name, metav1.DeleteOptions{})
@@ -137,65 +110,21 @@ func TestNamespaceHandlers(t *testing.T) {
 	assert.NilError(t, err, "ns not removed from cache")
 }
 
-func TestGetAnnotations(t *testing.T) {
-	tests := map[string]struct {
-		ns *v1.Namespace
-		f  nsFlags
+func TestGetEnableYuniKorn(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        triState
 	}{
-		"nil ns": {
-			ns: nil,
-			f:  nsFlags{enableYuniKorn: UNSET, generateAppID: UNSET},
-		},
-		"empty annotations": {
-			ns: &v1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: testNS,
-				},
-			},
-			f: nsFlags{enableYuniKorn: UNSET, generateAppID: UNSET},
-		},
-		"invalid values": {
-			ns: &v1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: testNS,
-					Annotations: map[string]string{
-						constants.AnnotationGenerateAppID:  "",
-						constants.AnnotationEnableYuniKorn: "unknown",
-					},
-				},
-			},
-			f: nsFlags{enableYuniKorn: FALSE, generateAppID: FALSE},
-		},
-		"true values": {
-			ns: &v1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: testNS,
-					Annotations: map[string]string{
-						constants.AnnotationEnableYuniKorn: trueStr,
-						constants.AnnotationGenerateAppID:  trueStr,
-					},
-				},
-			},
-			f: nsFlags{enableYuniKorn: TRUE, generateAppID: TRUE},
-		},
-		"distinct values": {
-			ns: &v1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: testNS,
-					Annotations: map[string]string{
-						constants.AnnotationGenerateAppID:  trueStr,
-						constants.AnnotationEnableYuniKorn: "false",
-					},
-				},
-			},
-			f: nsFlags{enableYuniKorn: FALSE, generateAppID: TRUE},
-		},
+		{"no annotations", nil, UNSET},
+		{"unrelated annotation", map[string]string{"key": "value"}, UNSET},
+		{"invalid value", map[string]string{constants.AnnotationEnableYuniKorn: "unknown"}, FALSE},
+		{"enabled", map[string]string{constants.AnnotationEnableYuniKorn: constants.True}, TRUE},
+		{"disabled", map[string]string{constants.AnnotationEnableYuniKorn: constants.False}, FALSE},
 	}
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			f := getAnnotationValues(test.ns)
-			assert.Equal(t, f.enableYuniKorn, test.f.enableYuniKorn, "enable value incorrect")
-			assert.Equal(t, f.generateAppID, test.f.generateAppID, "enable value incorrect")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, getEnableYuniKorn(test.annotations), test.want)
 		})
 	}
 }

@@ -311,7 +311,7 @@ func TestValidateConfigMap(t *testing.T) {
 			srv := serverMock(tt.mode)
 			defer srv.Close()
 			// both server and url pattern contains http://, so we need to delete one
-			controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", "", "", false, true)
+			controller := prepareController(t, strings.Replace(srv.URL, "http://", "", 1), "", "", false, true)
 			if tt.serverDown {
 				srv.Close()
 			}
@@ -360,13 +360,10 @@ func prepareConfigMap(data string) *v1.ConfigMap {
 	return configmap
 }
 
-func prepareController(t *testing.T, url string, processNs string, bypassNs string, labelNs string, noLabelNs string, bypassAuth bool, trustControllers bool) *AdmissionController {
+func prepareController(t *testing.T, url string, processNs string, bypassNs string, bypassAuth bool, trustControllers bool) *AdmissionController {
 	pcCache := createPriorityClassCacheForTest()
 	nsCache := createNamespaceClassCacheForTest()
-	nsCache.nameSpaces["disabled"] = nsFlags{
-		enableYuniKorn: FALSE,
-		generateAppID:  FALSE,
-	}
+	nsCache.nameSpaces["disabled"] = FALSE
 	if bypassNs == "" {
 		bypassNs = "^kube-system$"
 	}
@@ -374,8 +371,6 @@ func prepareController(t *testing.T, url string, processNs string, bypassNs stri
 		conf.AMWebHookSchedulerServiceAddress: url,
 		conf.AMFilteringProcessNamespaces:     processNs,
 		conf.AMFilteringBypassNamespaces:      bypassNs,
-		conf.AMFilteringLabelNamespaces:       labelNs,
-		conf.AMFilteringNoLabelNamespaces:     noLabelNs,
 		conf.AMAccessControlBypassAuth:        fmt.Sprintf("%t", bypassAuth),
 		conf.AMAccessControlTrustControllers:  fmt.Sprintf("%t", trustControllers),
 		conf.AMAccessControlSystemUsers:       "^system:serviceaccount:kube-system:job-controller$,^system:serviceaccount:kube-system:deployment-controller$",
@@ -432,7 +427,7 @@ func errorResponseMock(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestMutateYuniKorn(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", false, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", false, true)
 
 	// nil request
 	resp := ac.mutate(nil)
@@ -485,7 +480,7 @@ func TestMutateYuniKorn(t *testing.T) {
 }
 
 func TestMutatePod(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", false, true)
+	ac := prepareController(t, "", "^default$,^test-ns$,^bypass$", "^bypass$", false, true)
 
 	// pod with empty namespace should be scheduled to 'default' namespace
 	pod := v1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -548,23 +543,6 @@ func TestMutatePod(t *testing.T) {
 	assert.Check(t, resp.Allowed, "response not allowed for bypassed pod")
 	assert.Equal(t, len(resp.Patch), 0, "non-empty patch for bypassed pod")
 
-	// pod in no-label namespace
-	pod = v1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Namespace: "nolabel",
-	}}
-	req = &admissionv1.AdmissionRequest{
-		UID:       testUID,
-		Namespace: "nolabel",
-		Kind:      metav1.GroupVersionKind{Kind: metadata.Pod},
-	}
-	podJSON, err = json.Marshal(pod)
-	assert.NilError(t, err, "failed to marshal pod")
-	req.Object = runtime.RawExtension{Raw: podJSON}
-	resp = ac.mutate(req)
-	assert.Check(t, resp.Allowed, "response not allowed for nolabel pod")
-	assert.Equal(t, schedulerName(t, resp.Patch), "yunikorn", "yunikorn not set as scheduler for nolabel pod")
-	assert.Equal(t, len(labels(t, resp.Patch)), 0, "non-empty labels for nolabel pod")
-
 	// unknown object type
 	pod = v1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Namespace: testNS,
@@ -584,7 +562,7 @@ func TestMutatePod(t *testing.T) {
 }
 
 func TestMutateObject(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", false, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", false, true)
 	// deployment - annotation is set
 	deployment := &appsv1.Deployment{
 		Spec: appsv1.DeploymentSpec{
@@ -626,7 +604,7 @@ func TestMutateObject(t *testing.T) {
 	assert.Equal(t, annotationValue, "{\"user\":\"testExtUser\"}")
 
 	// deployment - annotation is not set, bypassAuth is enabled
-	ac = prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac = prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 	resp = ac.mutate(req)
 	assert.Check(t, resp.Allowed, "response not allowed for unknown object type")
 	assert.Equal(t, len(resp.Patch), 76, "incorrect patch for deployment")
@@ -644,7 +622,7 @@ func TestMutateObject(t *testing.T) {
 			},
 		},
 	}
-	ac = prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", false, true)
+	ac = prepareController(t, "", "", "^kube-system$,^bypass$", false, true)
 	req = &admissionv1.AdmissionRequest{
 		UID:       testUID,
 		Namespace: testNS,
@@ -663,7 +641,7 @@ func TestMutateObject(t *testing.T) {
 }
 
 func TestMutateUpdate(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 
 	// nil request
 	resp := ac.mutate(nil)
@@ -753,7 +731,7 @@ func TestMutateUpdate(t *testing.T) {
 }
 
 func TestMutateUser(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 
 	// nil request
 	resp := ac.mutate(nil)
@@ -802,7 +780,7 @@ func TestMutateUser(t *testing.T) {
 
 func TestMutateWithSchedulerSet(t *testing.T) {
 	// turn off auth bypass to make every user info check fail
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", false, false)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", false, false)
 
 	// nil request
 	resp := ac.mutate(nil)
@@ -836,7 +814,7 @@ func TestMutateWithSchedulerSet(t *testing.T) {
 }
 
 func TestMutateAppID(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 
 	// nil request
 	resp := ac.mutate(nil)
@@ -921,7 +899,7 @@ func TestMutateAppID(t *testing.T) {
 }
 
 func TestMutatePodResize(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 
 	toJSON := func(pod *v1.Pod) []byte {
 		podJSON, err := json.Marshal(pod)
@@ -979,7 +957,7 @@ func TestMutatePodResize(t *testing.T) {
 }
 
 func TestMutateUpdateObjectUnknown(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 
 	secret := &v1.Secret{
 		ObjectMeta: metav1.ObjectMeta{},
@@ -1057,7 +1035,7 @@ func TestMutateUpdateObjectUnknown(t *testing.T) {
 }
 
 func TestWorkloadBypass(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 
 	deployment := &appsv1.Deployment{
 		Spec: appsv1.DeploymentSpec{
@@ -1092,7 +1070,7 @@ func TestWorkloadBypass(t *testing.T) {
 }
 
 func TestMutateUpdateObject(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", true, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", true, true)
 
 	// nil request
 	resp := ac.mutate(nil)
@@ -1183,7 +1161,7 @@ func TestMutateUpdateObject(t *testing.T) {
 }
 
 func TestExternalAuthentication(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^bypass$", "", "^nolabel$", false, true)
+	ac := prepareController(t, "", "", "^kube-system$,^bypass$", false, true)
 
 	// validation fails, submitter user is not whitelisted
 	pod := v1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -1349,7 +1327,7 @@ func annotationsFromDeployment(t *testing.T, patch []byte) map[string]any {
 }
 
 func TestShouldProcessNamespace(t *testing.T) {
-	ac := prepareController(t, "", "", "^kube-system$,^pre-,-post$", "", "", false, true)
+	ac := prepareController(t, "", "", "^kube-system$,^pre-,-post$", false, true)
 
 	assert.Check(t, ac.shouldProcessNamespace("test"), "test namespace not allowed")
 	assert.Check(t, !ac.shouldProcessNamespace("kube-system"), "kube-system namespace allowed")
@@ -1358,15 +1336,15 @@ func TestShouldProcessNamespace(t *testing.T) {
 	assert.Check(t, !ac.shouldProcessNamespace("pre-ns"), "pre-ns namespace allowed")
 	assert.Check(t, !ac.shouldProcessNamespace("ns-post"), "ns-post namespace allowed")
 
-	ac = prepareController(t, "", "^allow-", "^allow-except-", "", "", false, true)
+	ac = prepareController(t, "", "^allow-", "^allow-except-", false, true)
 	assert.Check(t, !ac.shouldProcessNamespace("test"), "test namespace allowed when not on process list")
 	assert.Check(t, ac.shouldProcessNamespace("allow-this"), "allow-this namespace not allowed when on process list")
 	assert.Check(t, !ac.shouldProcessNamespace("allow-except-this"), "allow-except-this namespace allowed when on bypass list")
 
-	ac = prepareController(t, "", "^ns-no-annotation$", "^ns-regexp-deny$", "", "", false, true)
-	ac.nsCache.nameSpaces["ns-no-annotation"] = nsFlags{enableYuniKorn: UNSET, generateAppID: UNSET}
-	ac.nsCache.nameSpaces["ns-process-true"] = nsFlags{enableYuniKorn: TRUE, generateAppID: UNSET}
-	ac.nsCache.nameSpaces["ns-process-false"] = nsFlags{enableYuniKorn: FALSE, generateAppID: UNSET}
+	ac = prepareController(t, "", "^ns-no-annotation$", "^ns-regexp-deny$", false, true)
+	ac.nsCache.nameSpaces["ns-no-annotation"] = UNSET
+	ac.nsCache.nameSpaces["ns-process-true"] = TRUE
+	ac.nsCache.nameSpaces["ns-process-false"] = FALSE
 	assert.Check(t, ac.shouldProcessNamespace("ns-no-annotation"), "no annotation namespace allowed")
 	assert.Check(t, ac.shouldProcessNamespace("ns-process-true"), "namespace process true")
 	assert.Check(t, !ac.shouldProcessNamespace("ns-process-false"), "namespace process false")
@@ -1374,33 +1352,8 @@ func TestShouldProcessNamespace(t *testing.T) {
 
 	// check regexp override
 	assert.Check(t, !ac.shouldProcessNamespace("ns-regexp-deny"), "namespace deny regexp not allowed")
-	ac.nsCache.nameSpaces["ns-regexp-deny"] = nsFlags{enableYuniKorn: TRUE, generateAppID: UNSET}
+	ac.nsCache.nameSpaces["ns-regexp-deny"] = TRUE
 	assert.Check(t, ac.shouldProcessNamespace("ns-regexp-deny"), "namespace override via annotation")
-}
-
-func TestShouldLabelNamespace(t *testing.T) {
-	ac := prepareController(t, "", "", "", "", "^skip$", false, true)
-	assert.Check(t, ac.shouldLabelNamespace("test"), "test namespace not allowed")
-	assert.Check(t, !ac.shouldLabelNamespace("skip"), "skip namespace allowed when on no-label list")
-
-	ac = prepareController(t, "", "", "", "^allow-", "^allow-except-", false, true)
-	assert.Check(t, !ac.shouldLabelNamespace("test"), "test namespace allowed when not on label list")
-	assert.Check(t, ac.shouldLabelNamespace("allow-this"), "allow-this namespace not allowed when on label list")
-	assert.Check(t, !ac.shouldLabelNamespace("allow-except-this"), "allow-except-this namespace allowed when on no-label list")
-
-	ac = prepareController(t, "", "", "", "^ns-no-annotation$", "^ns-regexp-deny$", false, true)
-	ac.nsCache.nameSpaces["ns-no-annotation"] = nsFlags{enableYuniKorn: UNSET, generateAppID: UNSET}
-	ac.nsCache.nameSpaces["ns-generate-true"] = nsFlags{enableYuniKorn: UNSET, generateAppID: TRUE}
-	ac.nsCache.nameSpaces["ns-generate-false"] = nsFlags{enableYuniKorn: UNSET, generateAppID: FALSE}
-	assert.Check(t, ac.shouldLabelNamespace("ns-no-annotation"), "no annotation namespace allowed")
-	assert.Check(t, ac.shouldLabelNamespace("ns-generate-true"), "namespace generate true")
-	assert.Check(t, !ac.shouldLabelNamespace("ns-generate-false"), "namespace generate false")
-	assert.Check(t, !ac.shouldLabelNamespace("unknown"), "namespace unknown not allowed")
-
-	// check regexp override
-	assert.Check(t, !ac.shouldLabelNamespace("ns-regexp-deny"), "namespace deny regexp not allowed")
-	ac.nsCache.nameSpaces["ns-regexp-deny"] = nsFlags{enableYuniKorn: UNSET, generateAppID: TRUE}
-	assert.Check(t, ac.shouldLabelNamespace("ns-regexp-deny"), "namespace override via annotation")
 }
 
 func TestParseRegexes(t *testing.T) {
@@ -1448,12 +1401,6 @@ func TestInitAdmissionControllerRegexErrorHandling(t *testing.T) {
 	assert.Equal(t, 1, len(ac.conf.GetBypassNamespaces()))
 	assert.Equal(t, conf.DefaultFilteringBypassNamespaces, ac.conf.GetBypassNamespaces()[0].String(), "didn't fail on bad bypassNamespaces list")
 
-	ac = InitAdmissionController(createConfigWithOverrides(map[string]string{conf.AMFilteringLabelNamespaces: "("}), pcCache, nsCache)
-	assert.Equal(t, 0, len(ac.conf.GetLabelNamespaces()), "didn't fail on bad labelNamespaces list")
-
-	ac = InitAdmissionController(createConfigWithOverrides(map[string]string{conf.AMFilteringNoLabelNamespaces: "("}), pcCache, nsCache)
-	assert.Equal(t, 0, len(ac.conf.GetNoLabelNamespaces()), "didn't fail on bad noLabelNamespaces list")
-
 	ac = InitAdmissionController(createConfigWithOverrides(map[string]string{conf.AMAccessControlSystemUsers: "("}), pcCache, nsCache)
 	assert.Equal(t, 1, len(ac.conf.GetSystemUsers()))
 	assert.Equal(t, conf.DefaultAccessControlSystemUsers, ac.conf.GetSystemUsers()[0].String(), "didn't fail on bad systemUsers list")
@@ -1473,7 +1420,7 @@ func createPriorityClassCacheForTest() *PriorityClassCache {
 
 func createNamespaceClassCacheForTest() *NamespaceCache {
 	return &NamespaceCache{
-		nameSpaces: make(map[string]nsFlags),
+		nameSpaces: make(map[string]triState),
 	}
 }
 

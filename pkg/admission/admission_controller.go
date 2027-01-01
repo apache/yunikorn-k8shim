@@ -193,11 +193,8 @@ func (c *AdmissionController) processPod(req *admissionv1.AdmissionRequest, name
 	}
 
 	patch = updateSchedulerName(metadata.PodSchedulerPath, patch)
-
-	if c.shouldLabelNamespace(namespace) {
-		patch = c.updateLabels(namespace, &pod, patch)
-		patch = c.updatePreemptionInfo(&pod, patch)
-	}
+	patch = c.updateLabels(namespace, &pod, patch)
+	patch = c.updatePreemptionInfo(&pod, patch)
 	log.Log(log.Admission).Info("generated patch",
 		zap.String("namespace", namespace),
 		zap.String("podName", pod.Name),
@@ -570,29 +567,6 @@ func (c *AdmissionController) namespaceMatchesBypassList(namespace string) bool 
 	return false
 }
 
-func (c *AdmissionController) namespaceMatchesLabelList(namespace string) bool {
-	labelNamespaces := c.conf.GetLabelNamespaces()
-	if len(labelNamespaces) == 0 {
-		return true
-	}
-	for _, re := range labelNamespaces {
-		if re.MatchString(namespace) {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *AdmissionController) namespaceMatchesNoLabelList(namespace string) bool {
-	noLabelNamespaces := c.conf.GetNoLabelNamespaces()
-	for _, re := range noLabelNamespaces {
-		if re.MatchString(namespace) {
-			return true
-		}
-	}
-	return false
-}
-
 // shouldProcessNamespace returns true if the pod in the namespace must be redirected to the
 // YuniKorn scheduler by setting the schedulerName
 // First check is the namespace annotation (tri-state)
@@ -604,18 +578,6 @@ func (c *AdmissionController) shouldProcessNamespace(namespace string) bool {
 		return process == TRUE
 	}
 	return c.namespaceMatchesProcessList(namespace) && !c.namespaceMatchesBypassList(namespace)
-}
-
-// shouldLabelNamespace returns true if the pod in the namespace must be labeled
-// First check is the namespace annotation (tri-state)
-// - if present (FALSE, TRUE) return the value as boolean
-// - if not present (UNSET) fallback to matching names based on regexp
-func (c *AdmissionController) shouldLabelNamespace(namespace string) bool {
-	label := c.nsCache.generateAppID(namespace)
-	if label != UNSET {
-		return label == TRUE
-	}
-	return c.namespaceMatchesLabelList(namespace) && !c.namespaceMatchesNoLabelList(namespace)
 }
 
 func (c *AdmissionController) validateConfigMap(namespace string, cm *v1.ConfigMap) error {

@@ -31,7 +31,7 @@ import (
 )
 
 type NamespaceCache struct {
-	nameSpaces map[string]nsFlags
+	nameSpaces map[string]triState
 
 	locking.RWMutex
 }
@@ -44,20 +44,10 @@ const (
 	TRUE
 )
 
-// nsFlags defines the two flags that can be set on the namespace.
-// It needs to support a tri-state value showing presence besides true/false.
-// UNSET: not present
-// FALSE: false
-// TRUE: true
-type nsFlags struct {
-	enableYuniKorn triState
-	generateAppID  triState
-}
-
 // NewNamespaceCache creates a new cache and registers the handler for the cache with the Informer.
 func NewNamespaceCache(namespaces informersv1.NamespaceInformer) (*NamespaceCache, error) {
 	nsc := &NamespaceCache{
-		nameSpaces: make(map[string]nsFlags),
+		nameSpaces: make(map[string]triState),
 	}
 	if namespaces != nil {
 		_, err := namespaces.Informer().AddEventHandler(&namespaceUpdateHandler{cache: nsc})
@@ -77,19 +67,7 @@ func (nsc *NamespaceCache) enableYuniKorn(name string) triState {
 	if !ok {
 		return UNSET
 	}
-	return flag.enableYuniKorn
-}
-
-// generateAppID returns the value for the generateAppID flag (tri-state UNSET, TRUE or FALSE) for the namespace.
-func (nsc *NamespaceCache) generateAppID(name string) triState {
-	nsc.RLock()
-	defer nsc.RUnlock()
-
-	flag, ok := nsc.nameSpaces[name]
-	if !ok {
-		return UNSET
-	}
-	return flag.generateAppID
+	return flag
 }
 
 // namespaceExists for test only to see if the namespace has been added to the cache or not.
@@ -115,10 +93,10 @@ func (h *namespaceUpdateHandler) OnAdd(obj any, _ bool) {
 		return
 	}
 
-	newFlags := getAnnotationValues(ns)
+	enabled := getEnableYuniKorn(ns.Annotations)
 	h.cache.Lock()
 	defer h.cache.Unlock()
-	h.cache.nameSpaces[ns.Name] = newFlags
+	h.cache.nameSpaces[ns.Name] = enabled
 }
 
 // OnUpdate calls OnAdd for processing the namespace cache update.
@@ -147,30 +125,14 @@ func (h *namespaceUpdateHandler) OnDelete(obj any) {
 	delete(h.cache.nameSpaces, ns.Name)
 }
 
-// getAnnotationValues retrieves the annotation from the namespace.
-// Converts the presence and content into a tri-state nsFlags object containing all nsFlags.
-func getAnnotationValues(ns *v1.Namespace) nsFlags {
-	if ns == nil {
-		return nsFlags{UNSET, UNSET}
-	}
-
-	return nsFlags{
-		enableYuniKorn: getAnnotationValue(ns.Annotations, constants.AnnotationEnableYuniKorn),
-		generateAppID:  getAnnotationValue(ns.Annotations, constants.AnnotationGenerateAppID),
-	}
-}
-
-// getAnnotationValue retrieves the value of name from the map and convert it to a tri-state.
-// Returns UNSET if name is not present, TRUE if the value is set to "true", FALSE for all other cases.
-func getAnnotationValue(m map[string]string, name string) triState {
-	strVal, ok := m[name]
+// getEnableYuniKorn returns UNSET when the namespace has no override.
+func getEnableYuniKorn(annotations map[string]string) triState {
+	value, ok := annotations[constants.AnnotationEnableYuniKorn]
 	if !ok {
 		return UNSET
 	}
-	switch strVal {
-	case constants.True:
+	if value == constants.True {
 		return TRUE
-	default:
-		return FALSE
 	}
+	return FALSE
 }

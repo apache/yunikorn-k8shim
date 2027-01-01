@@ -35,8 +35,6 @@ func TestConfigMapVars(t *testing.T) {
 		AMWebHookSchedulerServiceAddress: "testAddress",
 		AMFilteringProcessNamespaces:     "testProcessNamespaces",
 		AMFilteringBypassNamespaces:      "testBypassNamespaces",
-		AMFilteringLabelNamespaces:       "testLabelNamespaces",
-		AMFilteringNoLabelNamespaces:     "testNolabelNamespaces",
 		AMFilteringGenerateUniqueAppIds:  "true",
 		AMAccessControlBypassAuth:        "true",
 		AMAccessControlSystemUsers:       "^systemuser$",
@@ -49,8 +47,6 @@ func TestConfigMapVars(t *testing.T) {
 	assert.Equal(t, conf.GetSchedulerServiceAddress(), "testAddress")
 	assert.Equal(t, conf.GetProcessNamespaces()[0].String(), "testProcessNamespaces")
 	assert.Equal(t, conf.GetBypassNamespaces()[0].String(), "testBypassNamespaces")
-	assert.Equal(t, conf.GetLabelNamespaces()[0].String(), "testLabelNamespaces")
-	assert.Equal(t, conf.GetNoLabelNamespaces()[0].String(), "testNolabelNamespaces")
 	assert.Equal(t, conf.GetGenerateUniqueAppIds(), true)
 	assert.Equal(t, conf.GetBypassAuth(), true)
 	assert.Equal(t, conf.GetSystemUsers()[0].String(), "^systemuser$")
@@ -66,8 +62,6 @@ func TestConfigMapVars(t *testing.T) {
 	assert.Equal(t, conf.GetSchedulerServiceAddress(), DefaultWebHookSchedulerServiceAddress)
 	assert.Equal(t, 0, len(conf.GetProcessNamespaces()))
 	assert.Equal(t, conf.GetBypassNamespaces()[0].String(), DefaultFilteringBypassNamespaces)
-	assert.Equal(t, 0, len(conf.GetLabelNamespaces()))
-	assert.Equal(t, 0, len(conf.GetNoLabelNamespaces()))
 	assert.Equal(t, conf.GetBypassAuth(), DefaultAccessControlBypassAuth)
 	assert.Equal(t, conf.GetSystemUsers()[0].String(), DefaultAccessControlSystemUsers)
 	assert.Equal(t, 0, len(conf.GetExternalUsers()))
