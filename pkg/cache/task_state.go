@@ -447,10 +447,10 @@ func callbacks(states *TStates) fsm.Callbacks {
 			task.handleSubmitTaskEvent()
 		},
 		leaveHook(states.Scheduling): func(_ context.Context, event *fsm.Event) {
-			// only Allocated binds the pod and uses the DRA Reserve
+			// the bind in Allocated takes over the reservation, any other state drops it
 			if event.Dst != states.Allocated {
 				task := event.Args[0].(*Task) //nolint:errcheck
-				task.deleteDRAReservation()
+				task.deleteReservation()
 			}
 		},
 	}

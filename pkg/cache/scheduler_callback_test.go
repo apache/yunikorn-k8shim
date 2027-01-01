@@ -34,12 +34,12 @@ import (
 	apis "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sEvents "k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 
 	"github.com/apache/yunikorn-k8shim/pkg/cache/external"
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/common/constants"
 	"github.com/apache/yunikorn-k8shim/pkg/common/events"
-	"github.com/apache/yunikorn-k8shim/pkg/common/test"
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
 	"github.com/apache/yunikorn-k8shim/pkg/dispatcher"
 	"github.com/apache/yunikorn-k8shim/pkg/plugin/predicates"
@@ -99,90 +99,6 @@ func TestUpdateAllocation_NewTask_TaskNotFound(t *testing.T) {
 	// Consume it before stopping the dispatcher so it cannot reach the next test.
 	err = utils.WaitForCondition(taskCompleted.Load, 10*time.Millisecond, time.Second)
 	assert.NilError(t, err, "CompleteTask was not handled before stopping the dispatcher")
-}
-
-func TestUpdateAllocation_NewTask_AssumePodFails(t *testing.T) {
-	callback, context := initCallbackTest(t, false, false)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-	binder := test.NewVolumeBinderMock()
-	const errMsg = "error assuming pod volumes"
-	binder.SetAssumePodVolumesError(errMsg)
-	setVolumeBinder(context, binder)
-
-	var rollbackSent atomic.Bool
-	//nolint:errcheck
-	context.apiProvider.(*client.MockedAPIProvider).MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
-		if request.Releases != nil {
-			for _, rel := range request.Releases.AllocationsToRelease {
-				if rel.TerminationType == si.TerminationType_SCHEDULING_FAILED_ON_RM {
-					rollbackSent.Store(true)
-				}
-			}
-		}
-		return nil
-	})
-
-	err := callback.UpdateAllocation(&si.AllocationResponse{
-		New: []*si.Allocation{
-			{
-				ApplicationID: appID,
-				AllocationKey: taskUID1,
-				NodeID:        fakeNodeName,
-			},
-		},
-	})
-	assert.NilError(t, err, "error updating allocation")
-	assert.Assert(t, !context.schedulerCache.IsAssumedPod(taskUID1))
-	assert.Assert(t, rollbackSent.Load(), "rollback release was not sent to scheduler")
-	task := context.getTask(appID, taskUID1)
-	assert.Equal(t, "", task.GetAllocationKey(), "allocation key should be cleared after rollback")
-	assert.Equal(t, TaskStates().Scheduling, task.GetTaskState(), "task should remain in Scheduling state")
-}
-
-func TestUpdateAllocation_PlaceholderTask_AssumePodFails(t *testing.T) {
-	callback, context := initCallbackTest(t, false, true)
-	defer dispatcher.UnregisterAllEventHandlers()
-	defer dispatcher.Stop()
-	binder := test.NewVolumeBinderMock()
-	const errMsg = "error assuming pod volumes"
-	binder.SetAssumePodVolumesError(errMsg)
-	setVolumeBinder(context, binder)
-	NewPlaceholderManager(context.apiProvider.GetAPIs())
-	recorder := k8sEvents.NewFakeRecorder(1024)
-	events.SetRecorder(recorder)
-	defer events.SetRecorder(events.NewMockedRecorder())
-
-	err := callback.UpdateAllocation(&si.AllocationResponse{
-		New: []*si.Allocation{
-			{
-				ApplicationID: appID,
-				AllocationKey: taskUID1,
-				NodeID:        fakeNodeName,
-			},
-		},
-	})
-	assert.ErrorContains(t, err, "placeholder task does not have volume bindings, AssumePod failed", "error should contain placeholder context")
-	assert.ErrorContains(t, err, errMsg, "error should wrap the original AssumePod error")
-	assert.Assert(t, !context.schedulerCache.IsAssumedPod(taskUID1))
-	task := context.getTask(appID, taskUID1)
-	err = utils.WaitForCondition(func() bool {
-		return task.GetTaskState() == TaskStates().Failed
-	}, 10*time.Millisecond, time.Second)
-	assert.NilError(t, err, "placeholder task has not transitioned to Failed state")
-	// FailWithEvent emits a Warning/"AssumePodError" event; afterTaskFail emits a Normal/"TaskFailed" event.
-	err = utils.WaitForCondition(func() bool {
-		return len(recorder.Events) == 2
-	}, 10*time.Millisecond, time.Second)
-	assert.NilError(t, err, "expected two K8s events to be recorded, got %d", len(recorder.Events))
-	assumePodErrorFound := false
-	for range 2 {
-		event := <-recorder.Events
-		if strings.Contains(event, "AssumePodError") {
-			assumePodErrorFound = true
-		}
-	}
-	assert.Assert(t, assumePodErrorFound, "no event with reason 'AssumePodError' was recorded")
 }
 
 // TestUpdateAllocation_ContextCanceled_ProcessesRemainingBatch verifies that a
@@ -402,6 +318,7 @@ func readAllocationKey(t *testing.T, task *Task) func() {
 func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 	states := TaskStates()
 	tests := map[string]struct {
+		failPrepare       bool
 		failReserve       bool
 		noCycleState      bool
 		completeInReserve bool
@@ -418,9 +335,12 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 		"reserve fails":    {failReserve: true, state: states.Scheduling, reserveCalls: 1, unreserveCalls: 1, rollback: true, finalState: states.Scheduling},
 		"task completes before the rollback": {failReserve: true, completeInReserve: true, state: states.Scheduling, reserveCalls: 1,
 			unreserveCalls: 1, rollback: true, finalState: states.Completed},
-		"no cycle state":       {noCycleState: true, state: states.Scheduling, rollback: true, finalState: states.Scheduling},
-		"task left Scheduling": {state: states.Completed, allocateEvents: 1, finalState: states.Completed},
-		"shutdown":             {shutdown: true, state: states.Scheduling, finalState: states.Scheduling},
+		// the core allocated the pod without the predicates
+		"no cycle state": {noCycleState: true, state: states.Scheduling, reserveCalls: 1, reservationKept: true, allocateEvents: 1,
+			finalState: states.Scheduling},
+		"prepare reserve fails": {failPrepare: true, state: states.Scheduling, rollback: true, finalState: states.Scheduling},
+		"task left Scheduling":  {state: states.Completed, allocateEvents: 1, finalState: states.Completed},
+		"shutdown":              {shutdown: true, state: states.Scheduling, finalState: states.Scheduling},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -428,6 +348,7 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 			allocateEvents := allocateTaskEvents(t)
 			cache, pod := task.context.schedulerCache, task.GetTaskPod()
 			cycleState := cache.GetCycleState(pod)
+			pm.prepared, pm.failPrepareReserve = cycleState, tc.failPrepare
 			if tc.noCycleState {
 				cache.DeleteCycleState(pod)
 			}
@@ -439,7 +360,13 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 				stopCtx = canceled
 			}
 
-			var reserved, unreserved, unlocked, wrongArgs, unreserveLocked, rolledBackFirst atomic.Int32
+			var prepared, reserved, unreserved, unlocked, wrongArgs, unreserveLocked, rolledBackFirst atomic.Int32
+			pm.prepareFn = func(p *v1.Pod, node *framework.NodeInfo) {
+				prepared.Add(1)
+				if p.UID != pod.UID || node.Node().Name != fakeNodeName {
+					wrongArgs.Add(1)
+				}
+			}
 			var rollback, badRollback atomic.Bool
 			pm.reserveFn = func(p *v1.Pod, cs *framework.CycleState, nodeName string) {
 				reserved.Add(1)
@@ -491,6 +418,7 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 			unreserveCalls, rolledBack := unreserved.Load(), rollback.Load()
 			stopReading()
 			assert.NilError(t, err, "error updating allocation")
+			assert.Equal(t, tc.reserveCalls > 0 || tc.failPrepare, prepared.Load() == 1, "PrepareReserve should run once before Reserve")
 			assert.Equal(t, tc.reserveCalls, reserved.Load(), "unexpected number of Reserve calls")
 			assert.Equal(t, int32(0), unlocked.Load(), "Reserve should run with the task lock held")
 			assert.Equal(t, tc.unreserveCalls, unreserveCalls, "unexpected number of Unreserve calls")
@@ -499,8 +427,10 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 			assert.Equal(t, int32(0), wrongArgs.Load(), "the plugin should get the pod, cycle state and node of the allocation")
 			assert.Equal(t, tc.rollback, rolledBack, "unexpected rollback")
 			assert.Assert(t, !badRollback.Load(), "the rollback should release this allocation after its cycle state is deleted")
-			assert.Equal(t, tc.rollback, cache.GetCycleState(pod) == nil, "the cycle state should be deleted only on rollback")
-			kept := getDRAReservation(task)
+			if !tc.noCycleState {
+				assert.Equal(t, tc.rollback, cache.GetCycleState(pod) == nil, "the cycle state should be deleted only on rollback")
+			}
+			kept := getReservation(task)
 			assert.Equal(t, tc.reservationKept, kept != nil, "unexpected reservation on the task")
 			if kept != nil {
 				assert.Assert(t, kept.cycleState == cycleState && kept.nodeName == fakeNodeName, "the reservation should keep the cycle state and node of the Reserve")
@@ -510,6 +440,30 @@ func TestUpdateAllocation_NewTask_DRAReserve(t *testing.T) {
 			assert.Equal(t, tc.finalState, task.GetTaskState(), "unexpected task state")
 		})
 	}
+}
+
+// TestUpdateAllocation_DelayedRollbackDoesNotBlock verifies that the core does not wait for the rollback that follows
+// a failed volume Reserve.
+func TestUpdateAllocation_DelayedRollbackDoesNotBlock(t *testing.T) {
+	task, pm, apiProvider := newDRAReserveTest(t, false, TaskStates().Scheduling)
+	pm.reserveErr = &predicates.PluginError{Plugin: names.VolumeBinding, Message: "conflict"}
+	var unreserved, released atomic.Bool
+	pm.unreserveFn = func(*v1.Pod, *framework.CycleState, string) { unreserved.Store(true) }
+	apiProvider.MockSchedulerAPIUpdateAllocationFn(func(request *si.AllocationRequest) error {
+		if request.Releases != nil {
+			released.Store(true)
+		}
+		return nil
+	})
+
+	err := NewAsyncRMCallback(task.context, t.Context()).UpdateAllocation(&si.AllocationResponse{
+		New: []*si.Allocation{{ApplicationID: appID1, AllocationKey: taskUID1, NodeID: fakeNodeName}},
+	})
+
+	assert.NilError(t, err)
+	assert.Assert(t, unreserved.Load(), "Unreserve should run before the delay")
+	assert.Assert(t, !released.Load(), "the core waited for the delayed rollback")
+	assert.NilError(t, utils.WaitForCondition(released.Load, 10*time.Millisecond, 5*time.Second), "no rollback")
 }
 
 func TestUpdateAllocation_AllocationRejected(t *testing.T) {
@@ -1168,8 +1122,14 @@ type mockPredicateManager struct {
 	failPreFilter        bool
 	failFilter           bool
 	failPreemptionFilter bool
+	failPrepareReserve   bool
 	failReserve          bool
 	failPreBind          bool
+	preBindErr           error                 // returned by PreBind if set
+	prepareErr           error                 // returned by PrepareReserve if set
+	reserveErr           error                 // returned by Reserve if set
+	prepared             *framework.CycleState // the cycle state PrepareReserve returns, a new one if nil
+	prepareFn            func(pod *v1.Pod, node *framework.NodeInfo)
 	reserveFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	preBindFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	unreserveFn          func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
@@ -1198,6 +1158,22 @@ func (m *mockPredicateManager) Filter(_ *v1.Pod, _ *framework.NodeInfo, _ *frame
 	}
 	return nil
 }
+func (m *mockPredicateManager) PrepareReserve(pod *v1.Pod, node *framework.NodeInfo) (*framework.CycleState, error) {
+	if m.prepareFn != nil {
+		m.prepareFn(pod, node)
+	}
+	if m.failPrepareReserve {
+		return nil, errors.New("fail prepare reserve")
+	}
+	if m.prepareErr != nil {
+		return nil, m.prepareErr
+	}
+	if m.prepared != nil {
+		return m.prepared, nil
+	}
+	return framework.NewCycleState(), nil
+}
+
 func (m *mockPredicateManager) Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error {
 	if m.reserveFn != nil {
 		m.reserveFn(pod, cycleState, nodeName)
@@ -1205,7 +1181,7 @@ func (m *mockPredicateManager) Reserve(pod *v1.Pod, cycleState *framework.CycleS
 	if m.failReserve {
 		return errors.New("fail reserve")
 	}
-	return nil
+	return m.reserveErr
 }
 
 func (m *mockPredicateManager) PreBind(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error {
@@ -1214,6 +1190,9 @@ func (m *mockPredicateManager) PreBind(pod *v1.Pod, cycleState *framework.CycleS
 	}
 	if m.failPreBind {
 		return errors.New("fail preBind")
+	}
+	if m.preBindErr != nil {
+		return m.preBindErr
 	}
 	return nil
 }

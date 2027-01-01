@@ -31,7 +31,6 @@ import (
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
 
 	"github.com/apache/yunikorn-k8shim/pkg/client"
 	"github.com/apache/yunikorn-k8shim/pkg/common/utils"
@@ -46,12 +45,11 @@ type SchedulerCache struct {
 	nodesMap       map[string]*framework.NodeInfo // node name to NodeInfo map
 	podsMap        map[string]*v1.Pod
 	pcMap          map[string]*schedulingv1.PriorityClass
-	assignedPods   map[string]string  // map of pods to the node they are currently assigned to
-	assumedPods    map[string]bool    // map of assumed pods, value indicates if pod volumes are all bound
-	orphanedPods   map[string]*v1.Pod // map of orphaned pods, keyed by pod UID
+	assignedPods   map[string]string   // map of pods to the node they are currently assigned to
+	assumedPods    map[string]struct{} // set of assumed pods
+	orphanedPods   map[string]*v1.Pod  // map of orphaned pods, keyed by pod UID
 	pvcRefCounts   map[string]map[string]int
-	podsCycleState map[string]*framework.CycleState     // map of pods to the cycle state
-	podVolumes     map[string]*volumebinding.PodVolumes // map of pods to the volumes assumed for them
+	podsCycleState map[string]*framework.CycleState // map of pods to the cycle state
 	lock           locking.RWMutex
 	clients        *client.Clients // client APIs
 	klogger        klog.Logger
@@ -71,11 +69,10 @@ func NewSchedulerCache(clients *client.Clients) *SchedulerCache {
 		podsMap:        make(map[string]*v1.Pod),
 		pcMap:          make(map[string]*schedulingv1.PriorityClass),
 		assignedPods:   make(map[string]string),
-		assumedPods:    make(map[string]bool),
+		assumedPods:    make(map[string]struct{}),
 		orphanedPods:   make(map[string]*v1.Pod),
 		pvcRefCounts:   make(map[string]map[string]int),
 		podsCycleState: make(map[string]*framework.CycleState),
-		podVolumes:     make(map[string]*volumebinding.PodVolumes),
 		clients:        clients,
 		klogger:        klog.NewKlogr(),
 	}
@@ -355,12 +352,6 @@ func (cache *SchedulerCache) isAssumedPod(podKey string) bool {
 	return ok
 }
 
-func (cache *SchedulerCache) ArePodVolumesAllBound(podKey string) bool {
-	cache.lock.RLock()
-	defer cache.lock.RUnlock()
-	return cache.assumedPods[podKey]
-}
-
 // UpdatePod updates a pod in the cache
 func (cache *SchedulerCache) UpdatePod(newPod *v1.Pod) bool {
 	cache.lock.Lock()
@@ -506,24 +497,23 @@ func (cache *SchedulerCache) GetPodNoLock(uid string) *v1.Pod {
 	return nil
 }
 
-func (cache *SchedulerCache) AssumePod(pod *v1.Pod, allBound bool) {
+func (cache *SchedulerCache) AssumePod(pod *v1.Pod) {
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
 	cache.dumpState("AssumePod.Pre")
 	defer cache.dumpState("AssumePod.Post")
-	cache.assumePod(pod, allBound)
+	cache.assumePod(pod)
 }
 
-func (cache *SchedulerCache) assumePod(pod *v1.Pod, allBound bool) {
+func (cache *SchedulerCache) assumePod(pod *v1.Pod) {
 	key := string(pod.UID)
 
 	log.Log(log.ShimCacheExternal).Debug("Adding assumed pod to cache",
 		zap.String("podName", pod.Name),
 		zap.String("podKey", key),
-		zap.String("node", pod.Spec.NodeName),
-		zap.Bool("allBound", allBound))
+		zap.String("node", pod.Spec.NodeName))
 	cache.updatePod(pod)
-	cache.assumedPods[key] = allBound
+	cache.assumedPods[key] = struct{}{}
 }
 
 func (cache *SchedulerCache) ForgetPod(pod *v1.Pod) {
@@ -696,22 +686,6 @@ func (cache *SchedulerCache) DeleteCycleState(pod *v1.Pod) {
 	delete(cache.podsCycleState, string(pod.UID))
 }
 
-// StorePodVolumes stores the volumes assumed for the pod.
-func (cache *SchedulerCache) StorePodVolumes(podKey string, podVolumes *volumebinding.PodVolumes) {
-	cache.lock.Lock()
-	defer cache.lock.Unlock()
-	cache.podVolumes[podKey] = podVolumes
-}
-
-// DeletePodVolumes removes the volumes stored for the pod and returns them, or nil if there are none.
-func (cache *SchedulerCache) DeletePodVolumes(podKey string) *volumebinding.PodVolumes {
-	cache.lock.Lock()
-	defer cache.lock.Unlock()
-	podVolumes := cache.podVolumes[podKey]
-	delete(cache.podVolumes, podKey)
-	return podVolumes
-}
-
 func (cache *SchedulerCache) GetSchedulerCacheDao() SchedulerCacheDao {
 	cache.lock.RLock()
 	defer cache.lock.RUnlock()
@@ -789,10 +763,9 @@ func (cache *SchedulerCache) GetSchedulerCacheDao() SchedulerCacheDao {
 			info.AssignedNode = nodeName
 		}
 	}
-	for podUID, allBound := range cache.assumedPods {
+	for podUID := range cache.assumedPods {
 		if info, ok := podSchedulingInfoByUID[podUID]; ok {
 			info.Assumed = true
-			info.AllVolumesBound = allBound
 		}
 	}
 
