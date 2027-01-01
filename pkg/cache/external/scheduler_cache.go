@@ -21,6 +21,7 @@ package external
 import (
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -39,6 +40,12 @@ import (
 	"github.com/apache/yunikorn-k8shim/pkg/log"
 )
 
+// postFilterState tracks a pod from the first Filter that finds a claim unavailable until a node passes.
+type postFilterState struct {
+	failed time.Time     // first failure since the last take
+	delay  time.Duration // from failed to the next take
+}
+
 // SchedulerCache maintains some critical information about nodes and pods used for scheduling.
 // Nodes are cached in the form of de-scheduler nodeInfo. Instead of re-creating all nodes info from scratch,
 // we replicate nodes info from de-scheduler, in order to re-use predicates functions.
@@ -51,6 +58,7 @@ type SchedulerCache struct {
 	orphanedPods   map[string]*v1.Pod // map of orphaned pods, keyed by pod UID
 	pvcRefCounts   map[string]map[string]int
 	podsCycleState map[string]*framework.CycleState     // map of pods to the cycle state
+	podsPostFilter map[string]*postFilterState          // pods with an unavailable claim
 	podVolumes     map[string]*volumebinding.PodVolumes // map of pods to the volumes assumed for them
 	lock           locking.RWMutex
 	clients        *client.Clients // client APIs
@@ -75,6 +83,7 @@ func NewSchedulerCache(clients *client.Clients) *SchedulerCache {
 		orphanedPods:   make(map[string]*v1.Pod),
 		pvcRefCounts:   make(map[string]map[string]int),
 		podsCycleState: make(map[string]*framework.CycleState),
+		podsPostFilter: make(map[string]*postFilterState),
 		podVolumes:     make(map[string]*volumebinding.PodVolumes),
 		clients:        clients,
 		klogger:        klog.NewKlogr(),
@@ -445,6 +454,7 @@ func (cache *SchedulerCache) updatePod(pod *v1.Pod) bool {
 		delete(cache.assumedPods, key)
 		delete(cache.orphanedPods, key)
 		delete(cache.podsCycleState, key)
+		delete(cache.podsPostFilter, key)
 	}
 
 	return result
@@ -484,6 +494,7 @@ func (cache *SchedulerCache) removePod(pod *v1.Pod) {
 	delete(cache.assumedPods, key)
 	delete(cache.orphanedPods, key)
 	delete(cache.podsCycleState, key)
+	delete(cache.podsPostFilter, key)
 }
 
 func (cache *SchedulerCache) GetPod(uid string) *v1.Pod {
@@ -694,6 +705,53 @@ func (cache *SchedulerCache) DeleteCycleState(pod *v1.Pod) {
 	cache.lock.Lock()
 	defer cache.lock.Unlock()
 	delete(cache.podsCycleState, string(pod.UID))
+}
+
+// RecordUnavailableClaim notes that Filter found a claim of the pod unavailable on a node.
+func (cache *SchedulerCache) RecordUnavailableClaim(pod *v1.Pod) {
+	if pod == nil {
+		return
+	}
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+	s := cache.podsPostFilter[string(pod.UID)]
+	if s == nil {
+		s = &postFilterState{}
+		cache.podsPostFilter[string(pod.UID)] = s
+	}
+	if s.failed.IsZero() {
+		s.failed = time.Now()
+	}
+}
+
+// TakePostFilter reports whether delay has passed since the first failure, and if so starts over. The delay
+// doubles with each take, up to maxDelay.
+func (cache *SchedulerCache) TakePostFilter(pod *v1.Pod, delay, maxDelay time.Duration) bool {
+	if pod == nil {
+		return false
+	}
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+	s := cache.podsPostFilter[string(pod.UID)]
+	if s == nil || s.failed.IsZero() {
+		return false
+	}
+	delay = max(delay, s.delay)
+	if time.Since(s.failed) < delay {
+		return false
+	}
+	s.failed, s.delay = time.Time{}, min(2*delay, maxDelay)
+	return true
+}
+
+// RemovePostFilterState forgets the pod once a node passes Filter.
+func (cache *SchedulerCache) RemovePostFilterState(pod *v1.Pod) {
+	if pod == nil {
+		return
+	}
+	cache.lock.Lock()
+	defer cache.lock.Unlock()
+	delete(cache.podsPostFilter, string(pod.UID))
 }
 
 // StorePodVolumes stores the volumes assumed for the pod.

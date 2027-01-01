@@ -1167,12 +1167,16 @@ var _ predicates.PredicateManager = &mockPredicateManager{}
 type mockPredicateManager struct {
 	failPreFilter        bool
 	failFilter           bool
+	filterMessage        string // of a failed Filter, "fail filter" if empty
 	failPreemptionFilter bool
 	failReserve          bool
 	failPreBind          bool
 	reserveFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	preBindFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	unreserveFn          func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
+	postFilterFn         func(pod *v1.Pod, cycleState *framework.CycleState) bool
+	filterFn             func(node *framework.NodeInfo, cycleState *framework.CycleState)
+	filterErrors         map[string]error // by node
 }
 
 func NewMockPredicateManager(failPreFilter, failFilter, failPreemptionFilter, failReserve bool, failPreBind bool) *mockPredicateManager {
@@ -1192,7 +1196,16 @@ func (m *mockPredicateManager) PreFilter(_ *v1.Pod, _ bool) (map[string]*si.Empt
 	return map[string]*si.Empty{}, framework.NewCycleState(), nil
 }
 
-func (m *mockPredicateManager) Filter(_ *v1.Pod, _ *framework.NodeInfo, _ *framework.CycleState, _ bool) error {
+func (m *mockPredicateManager) Filter(_ *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, _ bool) error {
+	if m.filterFn != nil {
+		m.filterFn(node, cycleState)
+	}
+	if err := m.filterErrors[node.Node().Name]; err != nil {
+		return err
+	}
+	if m.failFilter && m.filterMessage != "" {
+		return errors.New(m.filterMessage)
+	}
 	if m.failFilter {
 		return errors.New("fail filter")
 	}
@@ -1222,6 +1235,10 @@ func (m *mockPredicateManager) Unreserve(pod *v1.Pod, cycleState *framework.Cycl
 	if m.unreserveFn != nil {
 		m.unreserveFn(pod, cycleState, nodeName)
 	}
+}
+
+func (m *mockPredicateManager) PostFilter(pod *v1.Pod, cycleState *framework.CycleState) bool {
+	return m.postFilterFn != nil && m.postFilterFn(pod, cycleState)
 }
 
 func (m *mockPredicateManager) PreemptionFilter(_ *v1.Pod, _ *framework.NodeInfo, _ *framework.CycleState, _ []*v1.Pod, _ int) (int, map[string]int32) {

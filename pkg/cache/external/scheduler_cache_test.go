@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 	v1 "k8s.io/api/core/v1"
@@ -125,6 +126,53 @@ func TestAssignedPod(t *testing.T) {
 			assert.Equal(t, cachedPod.UID, pod.UID)
 		})
 	}
+}
+
+func TestPostFilterState(t *testing.T) {
+	cache := NewSchedulerCache(client.NewMockedAPIProvider(false).GetAPIs())
+	pod := &v1.Pod{ObjectMeta: apis.ObjectMeta{Name: podName1, Namespace: "default", UID: podUID1}}
+	cache.UpdatePod(pod)
+	const delay, maxDelay = time.Second, 3 * time.Second
+	take := func() bool { return cache.TakePostFilter(pod, delay, maxDelay) }
+	attempt := func() { cache.RecordUnavailableClaim(pod) }
+	// failedFor moves the first Filter failure that far into the past
+	failedFor := func(d time.Duration) { cache.podsPostFilter[podUID1].failed = time.Now().Add(-d) }
+
+	assert.Assert(t, !take(), "no claim was unavailable")
+	for _, due := range []time.Duration{delay, 2 * delay, maxDelay, maxDelay} {
+		attempt()
+		failedFor(due - 100*time.Millisecond)
+		assert.Assert(t, !take(), "before %s", due)
+		failedFor(due)
+		attempt() // a later failure does not restart the delay
+		assert.Assert(t, take(), "after %s", due)
+		assert.Assert(t, !take(), "one take for each delay")
+		attempt()
+		assert.Assert(t, !take(), "the delay runs from the next failure")
+	}
+
+	terminated := pod.DeepCopy()
+	terminated.Status.Phase = v1.PodSucceeded
+	removals := map[string]func(){
+		"a node passes":      func() { cache.RemovePostFilterState(pod) },
+		"the pod is removed": func() { cache.RemovePod(pod) },
+		"the pod terminates": func() { cache.UpdatePod(terminated) },
+	}
+	for name, remove := range removals {
+		cache.UpdatePod(pod)
+		attempt()
+		failedFor(maxDelay)
+		remove()
+		assert.Assert(t, !take(), name)
+		// the delay starts over
+		attempt()
+		failedFor(delay)
+		assert.Assert(t, take(), name)
+	}
+
+	cache.RecordUnavailableClaim(nil)
+	cache.RemovePostFilterState(nil)
+	assert.Assert(t, !cache.TakePostFilter(nil, 0, 0))
 }
 
 func TestRemovePodWithoutNodeName(t *testing.T) {

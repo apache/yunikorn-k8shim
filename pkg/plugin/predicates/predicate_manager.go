@@ -60,6 +60,8 @@ type PredicateManager interface {
 	PreBind(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error
 	// Unreserve Binding cycle - Unreserve the node, which may be gone from the cache
 	Unreserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
+	// PostFilter Scheduling cycle - deallocate an unavailable claim
+	PostFilter(pod *v1.Pod, cycleState *framework.CycleState) bool
 }
 
 var _ PredicateManager = &predicateManagerImpl{}
@@ -73,6 +75,7 @@ type predicateManagerImpl struct {
 	allocationFilters     *[]fwk.FilterPlugin
 	reservePlugins        *[]fwk.ReservePlugin
 	preBindPlugins        *[]fwk.PreBindPlugin
+	postFilterPlugins     *[]fwk.PostFilterPlugin
 	klogger               klog.Logger
 	sharedLister          fwk.SharedLister
 }
@@ -159,6 +162,24 @@ func (p *predicateManagerImpl) Unreserve(pod *v1.Pod, cycleState *framework.Cycl
 	for _, pl := range reservePl {
 		pl.Unreserve(context.Background(), cycleState, pod, nodeName)
 	}
+}
+
+// PostFilter runs the PostFilter plugins and reports whether a claim may have changed.
+func (p *predicateManagerImpl) PostFilter(pod *v1.Pod, cycleState *framework.CycleState) bool {
+	changed := false
+	for _, pl := range *p.postFilterPlugins {
+		_, status := pl.PostFilter(context.Background(), cycleState, pod, framework.NewDefaultNodeToStatus())
+		// DynamicResources gives a reason only when it deallocates or deletes a claim, or fails to
+		if status.Message() != "" {
+			changed = true
+			log.Log(log.ShimPredicates).Info("PostFilter plugin result",
+				zap.String("pluginName", pl.Name()),
+				zap.String("pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)),
+				zap.Stringer("code", status.Code()),
+				zap.String("message", status.Message()))
+		}
+	}
+	return changed
 }
 
 func (p *predicateManagerImpl) removePod(ctx context.Context, node fwk.NodeInfo, state *framework.CycleState, podToSchedule *v1.Pod, victim *v1.Pod) error {
@@ -254,6 +275,15 @@ func (p *predicateManagerImpl) runPreFilterPlugins(ctx context.Context, cycleSta
 	return nil, feasibleNodes
 }
 
+// FilterError is a Filter that failed to run, which says nothing about whether the pod fits the node.
+type FilterError struct {
+	Message string
+}
+
+func (e *FilterError) Error() string {
+	return e.Message
+}
+
 func (p *predicateManagerImpl) Filter(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, allocate bool) error {
 	ctx := context.Background()
 
@@ -262,6 +292,9 @@ func (p *predicateManagerImpl) Filter(pod *v1.Pod, node *framework.NodeInfo, cyc
 		status = p.runFilterPlugins(ctx, *p.allocationFilters, cycleState, pod, node)
 	} else {
 		status = p.runFilterPlugins(ctx, *p.reservationFilters, cycleState, pod, node)
+	}
+	if status.Code() == fwk.Error {
+		return &FilterError{Message: status.Message()}
 	}
 	if !status.IsSuccess() {
 		return errors.New(status.Message())
@@ -434,6 +467,7 @@ func newPredicateManagerInternal(
 
 	reserve := make([]fwk.Plugin, 0)
 	preBind := make([]fwk.Plugin, 0)
+	postFilter := make([]fwk.Plugin, 0)
 
 	addPlugins("PreFilter", createdPlugins, &resPre, reservationPreFilters)
 	addPlugins("PreFilter", createdPlugins, &allocPre, allocationPreFilters)
@@ -441,6 +475,8 @@ func newPredicateManagerInternal(
 	addPlugins("Filter", createdPlugins, &allocFilt, allocationFilters)
 	addPlugins("Reserve", createdPlugins, &reserve, reservePluginsMap)
 	addPlugins("PreBind", createdPlugins, &preBind, preBindPluginsMap)
+	// only for the Reserve plugins, so that DefaultPreemption never runs
+	addPlugins("PostFilter", createdPlugins, &postFilter, reservePluginsMap)
 
 	pm := &predicateManagerImpl{
 		reservationPreFilters: preFilterPlugins(resPre),
@@ -449,6 +485,7 @@ func newPredicateManagerInternal(
 		allocationFilters:     filterPlugins(allocFilt),
 		reservePlugins:        reservePlugins(reserve),
 		preBindPlugins:        preBindPlugins(preBind),
+		postFilterPlugins:     postFilterPlugins(postFilter),
 		klogger:               klog.NewKlogr(),
 		sharedLister:          handle.SnapshotSharedLister(),
 	}
@@ -495,6 +532,16 @@ func preBindPlugins(plugins []fwk.Plugin) *[]fwk.PreBindPlugin {
 		preBind, ok := plugin.(fwk.PreBindPlugin)
 		if ok {
 			result = append(result, preBind)
+		}
+	}
+	return &result
+}
+
+func postFilterPlugins(plugins []fwk.Plugin) *[]fwk.PostFilterPlugin {
+	result := make([]fwk.PostFilterPlugin, 0)
+	for _, plugin := range plugins {
+		if postFilter, ok := plugin.(fwk.PostFilterPlugin); ok {
+			result = append(result, postFilter)
 		}
 	}
 	return &result

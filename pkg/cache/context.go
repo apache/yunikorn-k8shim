@@ -23,7 +23,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,15 +35,19 @@ import (
 
 	"go.uber.org/zap"
 	v1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/klog/v2"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins"
@@ -71,6 +77,7 @@ var (
 	ErrorPodNotFound        = errors.New("predicates were not run because pod was not found in cache")
 	ErrorNodeNotFound       = errors.New("predicates were not run because node was not found in cache")
 	ErrorCycleStateNotFound = errors.New("predicates were not run because pod's cycle state was not found in cache")
+	ErrorClaimsUpdating     = errors.New("the claims of the pod are being updated")
 
 	defaultForeignPodDeleteBackoff = wait.Backoff{
 		Steps:    5,
@@ -78,6 +85,19 @@ var (
 		Factor:   2.0,
 		Cap:      5 * time.Second,
 	}
+)
+
+const (
+	// the DRA Filter message for a claim that a node cannot use
+	claimNotAvailable = "resourceclaim not available on the node"
+
+	// delays before PostFilter, like the pod backoff of kube-scheduler
+	defaultPostFilterDelay = time.Second
+	maxPostFilterDelay     = 10 * time.Second
+
+	// backoff between failed reads of a claim
+	claimReadDelay    = 10 * time.Millisecond
+	maxClaimReadDelay = 10 * time.Second
 )
 
 // context maintains scheduling state, like apps and apps' tasks.
@@ -93,6 +113,11 @@ type Context struct {
 	klogger                 klog.Logger
 	resourceSliceTracker    *tracker.Tracker
 	foreignPodDeleteBackoff wait.Backoff
+	draManager              fwk.SharedDRAManager // nil without DRA
+	claimUpdates            sync.Map             // pod UIDs with a claim update running
+	postFilterDelay         time.Duration
+	lifecycleCtx            context.Context // cancelled by Stop
+	cancel                  context.CancelFunc
 }
 
 // NewContext create a new context for the scheduler using a default (empty) configuration
@@ -108,6 +133,7 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 	// the cache needs informers and volumebinder
 	// nodecontroller needs the cache
 	// predictor need the cache, volumebinder and informers
+	lifecycleCtx, cancel := context.WithCancel(context.Background())
 	ctx := &Context{
 		applications:            make(map[string]*Application),
 		apiProvider:             apis,
@@ -116,6 +142,9 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 		lock:                    &locking.RWMutex{},
 		klogger:                 klog.NewKlogr(),
 		foreignPodDeleteBackoff: defaultForeignPodDeleteBackoff,
+		postFilterDelay:         defaultPostFilterDelay,
+		lifecycleCtx:            lifecycleCtx,
+		cancel:                  cancel,
 	}
 
 	// create the cache
@@ -142,6 +171,7 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 		}
 		ctx.resourceSliceTracker = resourceSliceTracker
 		sharedDRAManager = dynamicresources.NewDRAManager(context.TODO(), resourceClaimCache, resourceSliceTracker, informerFactory)
+		ctx.draManager = sharedDRAManager
 	}
 	config, err := predicates.DefaultConfig()
 	if err != nil {
@@ -153,6 +183,7 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 
 // Stop ends all background activity managed by Context.
 func (ctx *Context) Stop() {
+	ctx.cancel()
 	ctx.lock.Lock()
 	t := ctx.resourceSliceTracker
 	ctx.resourceSliceTracker = nil
@@ -816,11 +847,21 @@ func (ctx *Context) PreFilter(name string, allocate bool) *si.PreFilterPredicate
 			ErrorMessage:  ErrorPodNotFound.Error(),
 		}
 	}
+	if _, updating := ctx.claimUpdates.Load(pod.UID); updating {
+		return &si.PreFilterPredicatesResponse{
+			FeasibleNodes: make(map[string]*si.Empty),
+			Success:       false,
+			ErrorMessage:  ErrorClaimsUpdating.Error(),
+		}
+	}
 	// if pod exists in cache, try to run predicates
 	// need to lock cache here as predicates need a stable view into the cache
 	ctx.schedulerCache.LockForReads()
 	feasibleNodes, cycleState, err := ctx.predManager.PreFilter(pod, allocate)
 	ctx.schedulerCache.UnlockForReads()
+	if err == nil && allocate && len(pod.Spec.ResourceClaims) > 0 && ctx.startPostFilter(pod, cycleState) {
+		err = ErrorClaimsUpdating
+	}
 	if err == nil {
 		ctx.schedulerCache.StoreCycleState(pod, cycleState)
 		return &si.PreFilterPredicatesResponse{
@@ -835,6 +876,121 @@ func (ctx *Context) PreFilter(name string, allocate bool) *si.PreFilterPredicate
 	}
 }
 
+// startPostFilter starts PostFilter if it is due and no node passes Filter, and reports whether it did.
+func (ctx *Context) startPostFilter(pod *v1.Pod, cycleState *framework.CycleState) bool {
+	if !ctx.schedulerCache.TakePostFilter(pod, ctx.postFilterDelay, maxPostFilterDelay) || !ctx.hasClaimToDeallocate(pod) {
+		return false
+	}
+	ctx.schedulerCache.LockForReads()
+	names := slices.Collect(maps.Keys(ctx.schedulerCache.GetNodesInfoMap()))
+	ctx.schedulerCache.UnlockForReads()
+
+	// like kube-scheduler, deallocate only if no node fits now and no Filter failed. PostFilter deallocates one of
+	// the claims that Filter rejected in this cycle state.
+	unavailable := false
+	for _, name := range names {
+		node := ctx.schedulerCache.GetNode(name)
+		if node == nil {
+			continue
+		}
+		err := ctx.filterNode(pod, node, cycleState, true)
+		if err == nil {
+			return false
+		}
+		if _, failed := errors.AsType[*predicates.FilterError](err); failed {
+			return false
+		}
+		unavailable = unavailable || err.Error() == claimNotAvailable
+	}
+	if unavailable {
+		ctx.updateClaims(pod, func() bool { return ctx.predManager.PostFilter(pod, cycleState) })
+	}
+	return unavailable
+}
+
+// hasClaimToDeallocate reports whether PostFilter can free one of the claims of the pod.
+func (ctx *Context) hasClaimToDeallocate(pod *v1.Pod) bool {
+	if ctx.draManager == nil {
+		return false
+	}
+	return slices.ContainsFunc(pod.Spec.ResourceClaims, func(ref v1.PodResourceClaim) bool {
+		name, _, err := resourceclaim.Name(pod, &ref)
+		if err != nil || name == nil {
+			return false
+		}
+		claim, err := ctx.draManager.ResourceClaims().Get(pod.Namespace, *name)
+		if err != nil || claim.Status.Allocation == nil {
+			return false
+		}
+		reserved := claim.Status.ReservedFor
+		return len(reserved) == 0 || len(reserved) == 1 && reserved[0].UID == pod.UID
+	})
+}
+
+// updateClaims runs write, if any, and reads the claims of the pod again if a claim may have changed. PreFilter
+// fails the pod until then, since PostFilter and Unreserve write claims without updating the claim cache.
+func (ctx *Context) updateClaims(pod *v1.Pod, write func() bool) {
+	ctx.claimUpdates.Store(pod.UID, true)
+	// do not block the caller on the API server
+	go func() {
+		defer ctx.claimUpdates.Delete(pod.UID)
+		if write == nil || write() {
+			ctx.refreshClaims(pod)
+		}
+	}()
+}
+
+// refreshClaims reads the claims of the pod from the API server into the claim cache.
+func (ctx *Context) refreshClaims(pod *v1.Pod) {
+	if ctx.draManager == nil {
+		return
+	}
+	for i := range pod.Spec.ResourceClaims {
+		name, _, err := resourceclaim.Name(pod, &pod.Spec.ResourceClaims[i])
+		if err != nil || name == nil {
+			continue
+		}
+		claim := ctx.readClaim(pod, *name)
+		if claim == nil {
+			continue
+		}
+		// fails if the informer already delivered a newer version
+		if err = ctx.draManager.ResourceClaims().AssumeClaimAfterAPICall(claim); err != nil {
+			log.Log(log.ShimContext).Debug("resource claim not stored in the cache",
+				zap.String("podName", pod.Name), zap.String("claim", *name), zap.Error(err))
+		}
+	}
+}
+
+// readClaim retries until it reads the claim, or the claim or the pod is gone. A stale claim in the cache could
+// make PreBind leave the pod out of reservedFor.
+func (ctx *Context) readClaim(pod *v1.Pod, name string) *resourceapi.ResourceClaim {
+	claims := ctx.apiProvider.GetAPIs().KubeClient.GetClientSet().ResourceV1().ResourceClaims(pod.Namespace)
+	for delay := claimReadDelay; ; delay = min(2*delay, maxClaimReadDelay) {
+		claim, err := claims.Get(ctx.lifecycleCtx, name, metav1.GetOptions{})
+		if err == nil {
+			return claim
+		}
+		if apierrors.IsNotFound(err) || ctx.schedulerCache.GetPod(string(pod.UID)) == nil {
+			return nil
+		}
+		log.Log(log.ShimContext).Warn("unable to read the resource claim",
+			zap.String("podName", pod.Name), zap.String("namespace", pod.Namespace), zap.String("claim", name), zap.Error(err))
+		select {
+		case <-ctx.lifecycleCtx.Done():
+			return nil
+		case <-time.After(delay):
+		}
+	}
+}
+
+// filterNode runs the Filter plugins. They need a stable view into the cache.
+func (ctx *Context) filterNode(pod *v1.Pod, node *framework.NodeInfo, cycleState *framework.CycleState, allocate bool) error {
+	ctx.schedulerCache.LockForReads()
+	defer ctx.schedulerCache.UnlockForReads()
+	return ctx.predManager.Filter(pod, node, cycleState, allocate)
+}
+
 // IsPodFitNode evaluates given predicates based on current context
 func (ctx *Context) IsPodFitNode(name, node string, allocate bool) error {
 	ctx.lock.RLock()
@@ -847,10 +1003,16 @@ func (ctx *Context) IsPodFitNode(name, node string, allocate bool) error {
 			zap.String("node", node))
 		return err
 	}
-	// need to lock cache here as predicates need a stable view into the cache
-	ctx.schedulerCache.LockForReads()
-	defer ctx.schedulerCache.UnlockForReads()
-	err = ctx.predManager.Filter(pod, targetNode, cycleState, allocate)
+	err = ctx.filterNode(pod, targetNode, cycleState, allocate)
+	if allocate && len(pod.Spec.ResourceClaims) > 0 {
+		switch {
+		case err == nil:
+			// a node fits, no PostFilter needed
+			ctx.schedulerCache.RemovePostFilterState(pod)
+		case err.Error() == claimNotAvailable:
+			ctx.schedulerCache.RecordUnavailableClaim(pod)
+		}
+	}
 	return err
 }
 
@@ -970,6 +1132,10 @@ func (ctx *Context) preBind(name, node string) bool {
 // Lock free call: the plugins do not read the cache.
 func (ctx *Context) unreserve(pod *v1.Pod, cycleState *framework.CycleState, node string) {
 	ctx.predManager.Unreserve(pod, cycleState, node)
+	// Unreserve can take the pod out of reservedFor without updating the claim cache
+	if len(pod.Spec.ResourceClaims) > 0 {
+		ctx.updateClaims(pod, nil)
+	}
 }
 
 // call volume binder to bind pod volumes if necessary,
