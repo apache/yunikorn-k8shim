@@ -867,6 +867,7 @@ func TestAllocationRestoredOnNodeRegistration(t *testing.T) {
 				Build()
 			pod1 := createTestPod("root.a", "app0001", "task0001", podResource)
 			cluster.AddPod(pod1)
+			cluster.waitAndAssertApplicationState(t, "app0001", cache.ApplicationStates().Running)
 			cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
 			err = cluster.waitAndVerifySchedulerAllocations("root.a", partitionName, "app0001", 1)
 			assert.NilError(t, err, "pod was not allocated")
@@ -899,7 +900,11 @@ func TestAllocationRestoredOnNodeRegistration(t *testing.T) {
 			assert.NilError(t, err, "allocation was not restored when the node registered again")
 			coreNode := cluster.coreContext.Scheduler.GetClusterContext().GetNode("node-1", partitionName)
 			assert.Assert(t, coreNode != nil, "node is not registered in the core")
-			assert.Assert(t, coreNode.GetAllocation("task0001") != nil, "allocation is not restored on the node")
+			// the core adds the allocation to the application before the node
+			err = utils.WaitForCondition(func() bool {
+				return coreNode.GetAllocation("task0001") != nil
+			}, 10*time.Millisecond, 5*time.Second)
+			assert.NilError(t, err, "allocation is not restored on the node")
 			err = cluster.waitForApplicationStateInCore("app0001", partitionName, "Running")
 			assert.NilError(t, err, "application is not running in the core")
 			cluster.waitAndAssertTaskState(t, "app0001", "task0001", cache.TaskStates().Bound)
