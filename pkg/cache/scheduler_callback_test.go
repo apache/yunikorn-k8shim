@@ -1173,6 +1173,7 @@ type mockPredicateManager struct {
 	reserveFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	preBindFn            func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
 	unreserveFn          func(pod *v1.Pod, cycleState *framework.CycleState, nodeName string)
+	reportFilterErrorFn  func(pod *v1.Pod, last, next *framework.CycleState)
 }
 
 func NewMockPredicateManager(failPreFilter, failFilter, failPreemptionFilter, failReserve bool, failPreBind bool) *mockPredicateManager {
@@ -1198,6 +1199,12 @@ func (m *mockPredicateManager) Filter(_ *v1.Pod, _ *framework.NodeInfo, _ *frame
 	}
 	return nil
 }
+func (m *mockPredicateManager) ReportFilterError(pod *v1.Pod, last, next *framework.CycleState) {
+	if m.reportFilterErrorFn != nil {
+		m.reportFilterErrorFn(pod, last, next)
+	}
+}
+
 func (m *mockPredicateManager) Reserve(pod *v1.Pod, cycleState *framework.CycleState, nodeName string) error {
 	if m.reserveFn != nil {
 		m.reserveFn(pod, cycleState, nodeName)

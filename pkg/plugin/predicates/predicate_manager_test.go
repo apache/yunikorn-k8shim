@@ -519,14 +519,18 @@ func TestPluginErrorEvent(t *testing.T) {
 			nodeInfo.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}})
 
 			// two scheduling attempts with two Filter calls each: one event per attempt
+			var state *framework.CycleState
 			for range 2 {
-				_, state, err := p.PreFilter(pod, true)
+				_, next, err := p.PreFilter(pod, true)
 				if err == nil {
+					p.ReportFilterError(pod, state, next)
+					state = next
 					assert.Error(t, p.Filter(pod, nodeInfo, state, true), tt.err)
 					err = p.Filter(pod, nodeInfo, state, true)
 				}
 				assert.Error(t, err, tt.err)
 			}
+			reportFilterErrors(p, pod, state)
 
 			var got []string
 			for len(recorder.Events) > 0 {
@@ -565,7 +569,125 @@ func TestPluginErrorEventInPreemption(t *testing.T) {
 		index, _ := p.PreemptionFilter(pod, nodeInfo, state, []*v1.Pod{victim}, 0)
 		assert.Equal(t, index, -1)
 	}
+	reportFilterErrors(p, pod, state)
 	assert.Equal(t, len(recorder.Events), 1, "one event per cycle state")
+}
+
+func TestNoPluginErrorEventWhenPreemptionFindsANode(t *testing.T) {
+	recorder := k8sEvents.NewFakeRecorder(10)
+	events.SetRecorder(recorder)
+	defer events.SetRecorder(events.NewMockedRecorder())
+	r := make(runtime.Registry)
+	assert.NilError(t, r.Register("mock-filter", func(_ context.Context, _ runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+		return brokenNodeFilterPlugin{}, nil
+	}))
+	config, err := prepareConfig([]string{"mock-filter"})
+	assert.NilError(t, err)
+	handle, _ := getFrameworkHandle()
+	p := newPredicateManagerInternal(handle, r, config, nil, nil, nil, map[string]bool{"mock-filter": true}, nil, nil)
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", UID: "pod-uid"}}
+	victim := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "victim", UID: "victim-uid"}}
+	_, state, err := p.PreFilter(pod, true)
+	assert.NilError(t, err)
+
+	for _, tt := range []struct {
+		node  string
+		index int
+	}{{"broken-1", -1}, {"node-2", 0}} {
+		nodeInfo := framework.NewNodeInfo(victim)
+		nodeInfo.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: tt.node}})
+		index, _ := p.PreemptionFilter(pod, nodeInfo, state, []*v1.Pod{victim}, 0)
+		assert.Equal(t, index, tt.index)
+	}
+	reportFilterErrors(p, pod, state)
+	assert.Equal(t, len(recorder.Events), 0, "preemption found a node")
+}
+
+// reportFilterErrors makes the two later calls that put the Filter error of state in the pod events.
+func reportFilterErrors(p PredicateManager, pod *v1.Pod, state *framework.CycleState) {
+	for range 2 {
+		next := framework.NewCycleState()
+		next.Write(pluginErrorKey, &pluginErrorState{})
+		p.ReportFilterError(pod, state, next)
+		state = next
+	}
+}
+
+// brokenNodeFilterPlugin fails to run on the nodes whose names start with "broken".
+type brokenNodeFilterPlugin struct{}
+
+func (brokenNodeFilterPlugin) Name() string { return "mock-filter" }
+
+func (brokenNodeFilterPlugin) Filter(_ context.Context, _ fwk.CycleState, _ *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
+	if name := nodeInfo.Node().Name; strings.HasPrefix(name, "broken") {
+		return fwk.NewStatus(fwk.Error, "cannot check "+name)
+	}
+	return nil
+}
+
+// The core tries other nodes after a Filter error, for a pod with a reservation only after another PreFilter.
+func TestFilterErrorEventWaitsForTheOtherNodes(t *testing.T) {
+	const event = `Warning FailedScheduling running "mock-filter" filter plugin: cannot check broken-1`
+	type attempt struct {
+		reservation bool     // a reservation check
+		nodes       []string // checked after one PreFilter
+	}
+	tests := []struct {
+		name     string
+		attempts []attempt
+		events   []string
+	}{
+		{name: "a later node fits", attempts: []attempt{{nodes: []string{"broken-1", "node-2"}}}},
+		{name: "an earlier node fits", attempts: []attempt{{nodes: []string{"node-1", "broken-2"}}}},
+		{name: "a node fits after another PreFilter", attempts: []attempt{{nodes: []string{"broken-1"}}, {nodes: []string{"node-2"}}}},
+		{name: "no node fits", attempts: []attempt{{nodes: []string{"broken-1", "broken-2"}}}, events: []string{event}},
+		{name: "no node fits after another PreFilter", attempts: []attempt{{nodes: []string{"broken-1"}}, {nodes: []string{}}},
+			events: []string{event}},
+		{name: "a reservation check passes", attempts: []attempt{{nodes: []string{"broken-1"}}, {reservation: true, nodes: []string{"node-2"}}},
+			events: []string{event}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := k8sEvents.NewFakeRecorder(10)
+			events.SetRecorder(recorder)
+			defer events.SetRecorder(events.NewMockedRecorder())
+			r := make(runtime.Registry)
+			assert.NilError(t, r.Register("mock-filter", func(_ context.Context, _ runtime2.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return brokenNodeFilterPlugin{}, nil
+			}))
+			config, err := prepareConfig([]string{"mock-filter"})
+			assert.NilError(t, err)
+			handle, _ := getFrameworkHandle()
+			p := newPredicateManagerInternal(handle, r, config, nil, nil, nil, map[string]bool{"mock-filter": true}, nil, nil)
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", UID: "pod-uid"}}
+
+			var state *framework.CycleState
+			preFilter := func(allocate bool) {
+				_, next, preFilterErr := p.PreFilter(pod, allocate)
+				assert.NilError(t, preFilterErr)
+				p.ReportFilterError(pod, state, next)
+				state = next
+			}
+			for _, a := range tt.attempts {
+				preFilter(!a.reservation)
+				for _, name := range a.nodes {
+					nodeInfo := framework.NewNodeInfo()
+					nodeInfo.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+					fits := a.reservation || !strings.HasPrefix(name, "broken")
+					assert.Equal(t, p.Filter(pod, nodeInfo, state, !a.reservation) == nil, fits, name)
+				}
+			}
+			assert.Equal(t, len(recorder.Events), 0, "the pod has not been tried twice again")
+
+			preFilter(true)
+			preFilter(true)
+			var got []string
+			for len(recorder.Events) > 0 {
+				got = append(got, <-recorder.Events)
+			}
+			assert.DeepEqual(t, got, tt.events)
+		})
+	}
 }
 
 func TestPodFitsHost(t *testing.T) {
