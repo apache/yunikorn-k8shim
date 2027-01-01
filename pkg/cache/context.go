@@ -129,7 +129,7 @@ func NewContextWithBootstrapConfigMaps(apis client.APIProvider, bootstrapConfigM
 
 	var sharedDRAManager *dynamicresources.DefaultDRAManager
 	if apis.GetAPIs().IsFeatureEnabled(features.DynamicResourceAllocation) {
-		predicates.DisableUnsupportedDRAFeatures(feature.DefaultMutableFeatureGate, apis.GetAPIs().IsFeatureEnabled(features.DRAExtendedResource))
+		predicates.DisableUnsupportedDRAFeatures(feature.DefaultMutableFeatureGate)
 		resourceClaimInformer := apis.GetAPIs().ResourceClaimsInformer.Informer()
 		resourceClaimCache := assumecache.NewAssumeCache(ctx.klogger, resourceClaimInformer, "ResourceClaim", "", nil)
 		resourceSliceTracker, err := tracker.StartTracker(context.TODO(), tracker.Options{
